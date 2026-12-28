@@ -27,14 +27,31 @@ object AgentRuntime {
         val base = prepare(context, verify = true)
         val exe = File(base, if (pi) "bin/node" else "bin/python3")
         val script = File(base, if (pi) "cores/pi.mjs" else "cores/freehand.py")
-        val builder = ProcessBuilder(exe.absolutePath, script.absolutePath).directory(base)
+        val args = if (pi) listOf(exe.absolutePath, "--v8-pool-size=1", script.absolutePath)
+                   else listOf(exe.absolutePath, script.absolutePath)
+        val builder = ProcessBuilder(args).directory(base)
         builder.environment().apply {
             clear()
             put("PATH", "/system/bin")
             put("LANG", "C.UTF-8")
             put("PYTHONDONTWRITEBYTECODE", "1")
+            if (pi) {
+                put("HOME", base.absolutePath)
+                put("TMPDIR", context.cacheDir.absolutePath)
+                put("UV_USE_IO_URING", "0")
+                put("UV_THREADPOOL_SIZE", "2")
+            }
         }
         return SpawnSignalMask.start(builder)
+    }
+
+    /** Only on explicit selection, before any request. No command, key or
+     * model argument from the conversation enters the shell command. */
+    internal fun startPiCompat(context: Context, sessionId: String): Process {
+        val base = prepare(context, verify = true)
+        fun quoted(relative: String) = "'" + File(base, relative).absolutePath.replace("'", "'\\''") + "'"
+        return CoreSandbox.start(context, sessionId,
+            "exec ${quoted("bin/node")} ${quoted("cores/pi.mjs")}")
     }
 
     private fun sha(input: InputStream): String {

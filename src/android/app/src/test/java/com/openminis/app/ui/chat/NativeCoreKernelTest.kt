@@ -76,6 +76,32 @@ class NativeCoreKernelTest {
         assertThrows(IOException::class.java) { k.model(event("model", 1).put("receipt", altered)) }
     }
 
+    @Test fun failedStartDoesNotReplayOrPrintInternalPaths() {
+        var launches = 0
+        val run = CoreRun(ChatCore.PI, { launches++; throw IOException("secret/path") })
+        val error = assertThrows(IOException::class.java) { runBlocking { run.model(tools, "") } }
+        assertTrue(run.diagnostic(error).contains("启动进程"))
+        assertFalse(run.diagnostic(error).contains("secret"))
+        assertThrows(CancellationException::class.java) { runBlocking { run.model(tools, "") } }
+        assertEquals(1, launches)
+    }
+
+    @Test fun protocolErrorIsRedactedAndExitCodeIsVisible() {
+        val process = object : Process() {
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+            override fun getInputStream() = "{\"type\":\"error\",\"message\":\"private body\"}\n".byteInputStream()
+            override fun getErrorStream() = "private stderr".byteInputStream()
+            override fun waitFor() = 27
+            override fun exitValue() = 27
+            override fun destroy() = Unit
+        }
+        CoreWire(process, "Pi", 2000).use { wire ->
+            val e = assertThrows(CoreTransportFailure::class.java) { runBlocking { wire.receive() } }
+            assertTrue(e.message.orEmpty().contains("exit=27"))
+            assertFalse(e.message.orEmpty().contains("private"))
+        }
+    }
+
     @Test fun obsoleteTurnNeverStartsAChild() {
         var started = false
         val driver = CoreRun(ChatCore.PI, { started = true; error("unexpected") }) { false }

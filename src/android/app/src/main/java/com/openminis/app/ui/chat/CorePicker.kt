@@ -24,13 +24,18 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
     var report by remember(vm) { mutableStateOf("") }
     val compacting by vm.isCompacting.collectAsState()
     val running = streaming || testing || compacting
-    var next by remember(vm) { mutableStateOf(active) }
+    val appliedCompat by vm.piCompatibility.collectAsState()
+    var next by remember(vm, active) { mutableStateOf(active) }
+    var compat by remember(vm, appliedCompat) { mutableStateOf(appliedCompat) }
+    val selectedCompat = next == ChatCore.PI && compat
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("核心与运行环境") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("当前对话", style=MaterialTheme.typography.labelLarge, color=MaterialTheme.colorScheme.primary)
+                val route = if (appliedCompat) " · Chroot 兼容" else ""
+                val pending = if (next != active || selectedCompat != appliedCompat) "（选择尚未应用）" else ""
+                Text("当前对话：${active.label}$route$pending", style=MaterialTheme.typography.labelLarge, color=MaterialTheme.colorScheme.primary)
                 Column(Modifier.selectableGroup()) {
                     ChatCore.entries.forEach { item ->
                         Row(Modifier.fillMaxWidth().heightIn(min=60.dp).selectable(
@@ -51,7 +56,19 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                 }
                 HorizontalDivider(Modifier.padding(vertical=10.dp))
                 Text("本机引擎",style=MaterialTheme.typography.titleSmall)
-                Text("Pi 和 FreeHand 使用应用内置运行时，启动核心无需 Root。命令和终端仍需 Chroot 授权。",style=MaterialTheme.typography.bodySmall)
+                Text("默认使用内置运行时，启动核心无需 Root。命令和终端仍需 Chroot 授权。",style=MaterialTheme.typography.bodySmall)
+                if (next == ChatCore.PI) {
+                    Row(Modifier.fillMaxWidth().toggleable(value = compat, enabled = !running,
+                        role = Role.Switch, onValueChange = { compat = it; report = "" }),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Pi 兼容启动", style = MaterialTheme.typography.titleSmall)
+                            Text("直启失败时可选。通过 Chroot 启动同一 Pi，需 Root 授权。",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(checked = compat, enabled = !running, onCheckedChange = null)
+                    }
+                }
                 if (!vm.isDraftSession || !vm.currentSessionId.startsWith("__new__")) {
                     var location by remember(vm) { mutableStateOf("") }
                     LaunchedEffect(vm.currentSessionId) {
@@ -68,12 +85,15 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                         scope.launch {
                             try {
                                 for (core in listOf(ChatCore.FREEHAND, ChatCore.PI)) {
+                                    val useCompat = core == ChatCore.PI && selectedCompat
+                                    val sid = vm.currentSessionId.takeUnless { it.isBlank() || it.startsWith("__new__") } ?: "selfcheck"
+                                    val run = CoreRun(vm.context, core, sid, useCompat)
                                     val result = try {
-                                        val backend = CoreRun(vm.context, core).selfCheck()
-                                        "通过 · $backend"
+                                        "通过 · ${run.selfCheck()}"
                                     } catch (e: CancellationException) { throw e }
-                                    catch (e: Exception) { "启动或回执校验失败（${e.javaClass.simpleName}）" }
-                                    report += "${core.label}：$result\n"
+                                    catch (e: Exception) { "失败 · ${run.diagnostic(e)}" }
+                                    val method = if (useCompat) "Chroot 兼容" else "直启"
+                                    report += "${core.label}（$method）：$result\n"
                                 }
                             } finally { testing = false }
                         }
@@ -84,7 +104,7 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                 Text(if(streaming || compacting) "请等当前任务结束后再切换。" else "切换时同步更换执行指令，沿用历史、人格、模型、技能和工作区。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
             }
         },
-        confirmButton = { TextButton(enabled=!running,onClick={ if(vm.saveChatCore(next,true)) onClose() }) { Text("应用") } },
+        confirmButton = { TextButton(enabled=!running,onClick={ if(vm.saveChatCore(next,selectedCompat)) onClose() }) { Text("应用") } },
         dismissButton = { TextButton(onClick=onClose) { Text("取消") } }
     )
 }

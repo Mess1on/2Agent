@@ -6771,20 +6771,25 @@ class ChatViewModel(
 
     private val selectedCore = MutableStateFlow(ChatCore.read(context,sessionId))
     internal val chatCore = selectedCore.asStateFlow()
+    private val piCompat = MutableStateFlow(selectedCore.value == ChatCore.PI &&
+        context.getSharedPreferences("minis_core", 0).getBoolean("piCompat:$sessionId", false))
+    internal val piCompatibility = piCompat.asStateFlow()
     private fun persistChatCore(id: String) {
         if (id.isBlank() || id.startsWith("__new__")) return
         val edit = context.getSharedPreferences("minis_core",0).edit()
         val value = selectedCore.value
         if(value == ChatCore.MINIS) edit.remove("chat:$id") else edit.putString("chat:$id",value.name)
+        if (value == ChatCore.PI && piCompat.value) edit.putBoolean("piCompat:$id", true)
+        else edit.remove("piCompat:$id")
         edit.apply()
     }
-    @Suppress("UNUSED_PARAMETER") // Single native backend; retain the caller ABI.
     internal fun saveChatCore(core: ChatCore, preferChroot: Boolean): Boolean {
         if (helperSessionOccupied || _isCompacting.value || liveTurn.liveGeneration() != null) return false
         if (core != selectedCore.value) {
             contextFixedTokens = 0
             trimReplanPending = true
         }
+        piCompat.value = core == ChatCore.PI && preferChroot
         selectedCore.value = core
         persistChatCore(activeSessionId)
         return true
@@ -12123,7 +12128,8 @@ class ChatViewModel(
             taskControl.begin(turnGen,interactive && !isHelper,guard && (options.checkpoint || taskControl.goal.value?.status == "active"))
             var returned = false
             val core = selectedCore.value
-            val driver = if (core == ChatCore.MINIS) null else CoreRun(context, core) { liveTurn.isLive(turnGen) }
+            val driver = if (core == ChatCore.MINIS) null else
+                CoreRun(context, core, activeSessionId, piCompat.value) { liveTurn.isLive(turnGen) }
             val view = if (core == ChatCore.FREEHAND && !isHelper) FreeHandContext(turnGen) else null
             if (view != null) workingView.set(view)
             try {

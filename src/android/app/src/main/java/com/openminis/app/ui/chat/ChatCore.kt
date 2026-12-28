@@ -26,14 +26,30 @@ internal class CoreRun(
     private val launch: () -> Process,
     private val live: () -> Boolean = { true },
 ) : Closeable {
-    constructor(ctx: Context, core: ChatCore, live: () -> Boolean = { true }) : this(
-        core, { AgentRuntime.startCore(ctx.applicationContext, core == ChatCore.PI) }, live,
+    constructor(ctx: Context, core: ChatCore, sessionId: String, piCompat: Boolean,
+                live: () -> Boolean = { true }) : this(
+        core, {
+            if (core == ChatCore.PI && piCompat) AgentRuntime.startPiCompat(ctx.applicationContext, sessionId)
+            else AgentRuntime.startCore(ctx.applicationContext, core == ChatCore.PI)
+        }, live,
     )
 
     init { require(core != ChatCore.MINIS) }
     private var wire: CoreWire? = null
     private var kernel = NativeCoreKernel(core)
     private var closed = false
+    private var stage = "准备运行时"
+
+    fun diagnostic(e: Exception): String {
+        val detail = when (e) {
+            is CoreTransportFailure -> e.message
+            is com.openminis.app.sandbox.ChrootFailure -> e.stage
+            is java.io.FileNotFoundException -> "文件缺失"
+            is java.io.IOException -> if (stage == "启动进程") "进程启动失败" else "协议或回执不匹配"
+            else -> e.javaClass.simpleName
+        }
+        return "$stage · $detail"
+    }
 
     private suspend fun active() {
         currentCoroutineContext().ensureActive()
@@ -59,14 +75,16 @@ internal class CoreRun(
     suspend fun model(tools: List<AgentToolDefinition>, text: String) = exchange {
         if (wire == null) {
             val frame = kernel.start(tools, text)
+            stage = "启动进程"
             withContext(Dispatchers.IO) {
                 val process = launch()
                 try { wire = CoreWire(process, core.label) }
                 catch (t: Throwable) { process.destroyForcibly(); throw t }
             }
             active()
+            stage = "首帧握手"
             checkNotNull(wire).send(frame)
-        }
+        } else stage = "下一轮回执"
         kernel.model(checkNotNull(wire).receive())
     }
 
@@ -97,12 +115,16 @@ internal class CoreRun(
         try {
             model(tools, "自检")
             val calls = listOf("a", "b").map { Triple(it, name, JSONObject().put("key", "测试-$it")) }
+            stage = "提交模拟回复"
             reply("检查中", calls)
             for ((id, _, _) in calls) {
+                stage = "工具认领 $id"
                 claim(id)
+                stage = "工具结果 $id"
                 result(id, listOf(AgentContentPart.ToolResult(id, name, "回执-$id", isError = id == "a")))
             }
             model(tools, "")
+            stage = "结束回执"
             reply("完成", emptyList())
             return if (core == ChatCore.PI) "Pi Agent Core 1.11.0" else "FreeHand 0.1.6"
         } finally { close() }
