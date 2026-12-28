@@ -291,11 +291,8 @@ class ThinkingPassbackMatrixTest {
      * round-trip is a `function_call` (synthetic `fc_syn_` id when the call was not
      * born on this path) followed by its `function_call_output`.
      *
-     * KNOWN GAP: no `reasoning` item is echoed. iOS re-attaches captured
-     * reasoning items (id + encrypted_content) so a relay that validates
-     * "reasoning_text must be passed back" (GH#368) accepts the next turn; Android
-     * has no reasoning item on the input array at all. Pinned as ⚠️ rather than a
-     * failure so the rest of the matrix stays green.
+     * Responses reasoning items are echoed with their encrypted content. The
+     * human-readable summary is not a substitute for this item when store=false.
      */
     @Test
     fun `responses api converts the tool round-trip to typed items`() {
@@ -320,11 +317,9 @@ class ThinkingPassbackMatrixTest {
         )
         assertEquals("high", body.getJSONObject("reasoning").getString("effort"))
         assertFalse("reasoning_content is a chat-completions field, not a Responses one", body.toString().contains("reasoning_content"))
-        // KNOWN GAP: expected a {"type":"reasoning", ...} item ahead of the
-        // function_call carrying the captured reasoning back (iOS parity).
-        if (types.none { it == "reasoning" }) {
-            println("⚠️ KNOWN GAP [T18/responses]: Android Responses input carries no reasoning item — captured reasoning is not passed back (GH#368 class)")
-        }
+        // No captured encrypted item in this generic fixture: a fabricated
+        // Responses reasoning item would be just as invalid as dropping one.
+        assertFalse(types.contains("reasoning"))
     }
 
     // ============================================================ Anthropic protocol

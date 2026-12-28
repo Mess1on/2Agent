@@ -171,12 +171,6 @@ class AnthropicProvider internal constructor(
 
         val startTime = System.currentTimeMillis()
 
-        // Capture request headers as map
-        val headerMap = mutableMapOf<String, String>()
-        for (name in request.headers.names()) {
-            headerMap[name] = request.headers[name] ?: ""
-        }
-
         val response = client.newCall(request).execute()
         val durationMs = System.currentTimeMillis() - startTime
         // [T-quota-claude-subscription] Errors included: a 429 still reports usage.
@@ -193,16 +187,16 @@ class AnthropicProvider internal constructor(
                 com.openminis.app.debug.LLMRequestLog.add(
                     com.openminis.app.debug.LLMRequestLog.Entry(
                         provider = "anthropic",
-                        requestURL = request.url.toString(),
-                        requestHeaders = headerMap,
-                        requestBody = bodyStr,
+                        requestURL = "/messages",
+                        requestHeaders = emptyMap(),
+                        requestBody = """{"bodyLen":${bodyStr.length}}""",
                         durationMs = durationMs,
                         responseStatusCode = response.code,
-                        responseBody = errorBody.take(2000),
+                        responseBody = """{"bodyLen":${errorBody.length}}""",
                     )
                 )
             }
-            android.util.Log.e("AnthropicProvider", "Stream failed: ${response.code} isOAuth=$isOAuth body=${errorBody.take(300)}")
+            android.util.Log.e("AnthropicProvider", "Stream failed: ${response.code} isOAuth=$isOAuth bodyLen=${errorBody.length}")
             throw mapHttpError(response.code, errorBody, response.header("Retry-After"))
         }
 
@@ -211,9 +205,9 @@ class AnthropicProvider internal constructor(
             com.openminis.app.debug.LLMRequestLog.add(
                 com.openminis.app.debug.LLMRequestLog.Entry(
                     provider = "anthropic",
-                    requestURL = request.url.toString(),
-                    requestHeaders = headerMap,
-                    requestBody = bodyStr,
+                    requestURL = "/messages",
+                    requestHeaders = emptyMap(),
+                    requestBody = """{"bodyLen":${bodyStr.length}}""",
                     durationMs = durationMs,
                     responseStatusCode = response.code,
                 )
@@ -283,22 +277,9 @@ class AnthropicProvider internal constructor(
                 if (payload == "[DONE]") { sawDone = true; break }
 
                 val event = try { JSONObject(payload) } catch (_: Exception) { continue }
-                // [T-android-vm-store-leak] Gated on DEBUG. This dumps the ENTIRE
-                // raw SSE payload for every event — ~8.5k lines and 1.4 MB in a
-                // 3-hour device log, 20% of the whole file. The `$payload`
-                // interpolation builds that string BEFORE logcat decides whether
-                // anything is listening, so a release build paid the allocation
-                // and the I/O in full. Note the T321 summary right below this
-                // deliberately logs only counts and lengths "never the actual
-                // delta text — keeps log volume bounded"; this line was quietly
-                // undoing that.
-                //
-                // NOT the cause of the stutter this was filed under (the log
-                // shows the heaviest SSE hour had ZERO of the blocking GCs), but
-                // it is real per-token overhead on the hot streaming path and
-                // does not belong in a shipped build.
+                // Never log raw model output or tool arguments, even in debug builds.
                 if (com.openminis.app.BuildConfig.DEBUG) {
-                    android.util.Log.d("ToolChain[Provider]", "RAW SSE: $payload")
+                    android.util.Log.d("ToolChain[Provider]", "SSE frame: payloadLen=${payload.length}")
                 }
                 val eventType = event.safeOptString("type", "")
                 eventCounts[eventType] = (eventCounts[eventType] ?: 0) + 1
@@ -358,7 +339,7 @@ class AnthropicProvider internal constructor(
                             } catch (_: Exception) {
                                 JSONObject()
                             }
-                            android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete id=$currentToolId name=$currentToolName args=${args.toString().take(300)}")
+                            android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete argsLen=${toolInputBuffer.length}")
                             send(LLMStreamChunk.ToolCallComplete(currentToolId!!, currentToolName!!, args))
                             currentToolId = null
                             currentToolName = null
@@ -400,7 +381,7 @@ class AnthropicProvider internal constructor(
                         val errMessage = err?.safeOptString("message", "") ?: payload.take(500)
                         android.util.Log.w(
                             "AnthropicProvider",
-                            "SSE error frame mid-stream: type=$errType message=${errMessage.take(200)}",
+                            "SSE error frame mid-stream: messageLen=${errMessage.length}",
                         )
                         // Map the documented error `type` onto the same LLMError
                         // shapes mapHttpError produces for the equivalent HTTP
@@ -752,7 +733,9 @@ class AnthropicProvider internal constructor(
                 // the compat proxy still 400s. Mirrors iOS
                 // injectThinkingBlocksForCompatProxy (unsigned block, no
                 // signature). User turns never carry thinking.
-                if (echoThinking && msg.role == LLMMessage.Role.ASSISTANT) {
+                if (echoThinking && msg.role == LLMMessage.Role.ASSISTANT &&
+                    !com.openminis.app.provider.openai.ResponsesReasoningPassback.isEnvelope(msg.reasoningContent)
+                ) {
                     contentArray.put(JSONObject().apply {
                         put("type", "thinking")
                         put("thinking", msg.reasoningContent ?: "")
@@ -827,7 +810,9 @@ class AnthropicProvider internal constructor(
                         put("text", msg.content)
                     })
                     obj.put("content", contentArray)
-                } else if (echoThinking && msg.role == LLMMessage.Role.ASSISTANT) {
+                } else if (echoThinking && msg.role == LLMMessage.Role.ASSISTANT &&
+                    !com.openminis.app.provider.openai.ResponsesReasoningPassback.isEnvelope(msg.reasoningContent)
+                ) {
                     // [T-android-anthropic-thinking-echo] (issue #70) Assistant
                     // turn with no structured parts (plain-text reply, or history
                     // rehydrated without contentParts). Still must carry its

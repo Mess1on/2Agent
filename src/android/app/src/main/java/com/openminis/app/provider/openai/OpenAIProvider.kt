@@ -821,6 +821,16 @@ class OpenAIProvider private constructor(
      */
     private val usesChatCompletionsAPI: Boolean get() = forceChatCompletions || (!isOAuth && !useResponsesAPI)
 
+    // Bind to the actual serving instance and endpoint, not the UI selection. A recovery
+    // draft has no attribution columns, so its replay scope travels with the item itself.
+    internal fun responsesReplayScope(): String? {
+        val instance = thinkingRuleInstanceId?.takeIf { it.isNotBlank() } ?: return null
+        if (usesChatCompletionsAPI || absoluteEndpointOverride != null) return null
+        val endpoint = if (isCodexOAuth) "codex" else if (isAzure) azureBase else basePath
+        return PromptCacheKeys.hashed(JSONArray().put(instance).put(endpoint).put(model.id)
+            .put(codexAccountId).put(sessionId).toString())
+    }
+
     /**
      * [T-ctx-count-reasoning] Same gate as `echoReasoning` in [buildRequestBody]
      * (Chat Completions only; Mistral / Cerebras reject the field).
@@ -1391,10 +1401,14 @@ class OpenAIProvider private constructor(
                         recovery.rejected429(it.retryAfterSec)
                     }
                     400, 413, 422 -> {
-                        val overflow = com.openminis.app.data.ContextOverflowGuard.isContextOverflow(
-                            code, response.peekBody(64 * 1024L).string(),
-                        )
-                        LLMError.ProviderError(if (overflow) "context_length_exceeded" else "HTTP $code", httpStatus = code)
+                        val detail = response.peekBody(64 * 1024L).string()
+                        val reason = when {
+                            code == 400 && ResponsesReasoningPassback.isContinuationContextRejection(detail) ->
+                                ResponsesReasoningPassback.REJECTION
+                            com.openminis.app.data.ContextOverflowGuard.isContextOverflow(code, detail) -> "context_length_exceeded"
+                            else -> "HTTP $code"
+                        }
+                        LLMError.ProviderError(reason, httpStatus = code)
                     }
                     else -> recovery.failure(com.openminis.app.network.RecoveryContext.UNKNOWN)
                 }
@@ -1553,10 +1567,6 @@ class OpenAIProvider private constructor(
             promptCacheKey = body.optString("prompt_cache_key"),
             responsesApi = !chatCompletions,
         )
-        val headerMap = mutableMapOf<String, String>()
-        for (name in request.headers.names()) {
-            headerMap[name] = request.headers[name] ?: ""
-        }
         val startTime = System.currentTimeMillis()
 
         // T321: request-side diagnostic log. Header *keys* + Authorization
@@ -1579,8 +1589,8 @@ class OpenAIProvider private constructor(
                 } ?: false)
             com.openminis.app.logging.AppLogger.info(
                 "OpenAIProvider",
-                "[T321] → REQ url=${request.url} model=${model.id} stream=${body.optBoolean("stream", false)} " +
-                    "headerKeys=${request.headers.names()} authPresent=$authPresent " +
+                "[T321] → REQ stream=${body.optBoolean("stream", false)} " +
+                    "headerCount=${request.headers.size} authPresent=$authPresent " +
                     "messages=$msgsLen tools=$toolsLen temp=$temp maxTokens=$maxTok hasSystem=$hasSystem " +
                     "useResponsesAPI=${!chatCompletions} bodyLen=${bodyStr.length}"
             )
@@ -1695,36 +1705,34 @@ class OpenAIProvider private constructor(
             val openAiHdrs = rh.names().filter { it.lowercase().startsWith("openai-") }
             com.openminis.app.logging.AppLogger.info(
                 "OpenAIProvider",
-                "[T321] ← RSP status=${response.code} content-type=$ct x-request-id=$rid " +
-                    "headerKeys=${rh.names()} openAiHeaders=${openAiHdrs.associateWith { rh[it] ?: "" }}"
+                "[T321] ← RSP status=${response.code} content-type=$ct requestIdPresent=${rid.isNotEmpty()} " +
+                    "headerCount=${rh.names().size} openAiHeaderCount=${openAiHdrs.size}"
             )
         }
         if (!response.isSuccessful) {
             val errorBody = response.body?.string() ?: ""
-            // T321: full error body — debug-only, but kept unconditional here
-            // since non-2xx is rare and the body is critical for diagnosis.
+            // Errors may echo input items. Never copy the body to diagnostics.
             com.openminis.app.logging.AppLogger.error(
                 "OpenAIProvider",
-                "[T321] ← HTTP ${response.code} error body: $errorBody"
+                "[T321] ← HTTP ${response.code} error bodyLen=${errorBody.length}"
             )
             response.close()
-            // T302: skip the LLMRequestLog write entirely on release builds —
-            // not just to avoid the (already-truncated) retention cost, but to
-            // dodge constructing the Entry / headerMap copies that go with it.
+            // Only structural metadata belongs in the debug RPC ring.
             if (com.openminis.app.BuildConfig.DEV_TOOLS) {
                 com.openminis.app.debug.LLMRequestLog.add(
                     com.openminis.app.debug.LLMRequestLog.Entry(
                         provider = "openai",
-                        requestURL = request.url.toString(),
-                        requestHeaders = headerMap,
-                        requestBody = bodyStr,
+                        requestURL = if (chatCompletions) "/chat/completions" else "/responses",
+                        requestHeaders = emptyMap(),
+                        requestBody = """{"bodyLen":${bodyStr.length}}""",
                         durationMs = System.currentTimeMillis() - startTime,
                         responseStatusCode = response.code,
-                        responseBody = errorBody.take(2000),
+                        responseBody = """{"bodyLen":${errorBody.length}}""",
                     )
                 )
             }
             val mapped = mapHttpError(response.code, errorBody, response.header("Retry-After"))
+            if (mapped is LLMError.ProviderError && mapped.detail == ResponsesReasoningPassback.REJECTION) throw mapped
             // [FIX-261112-01] The endpoint refused the effort tier itself (Kimi
             // behind a relay and xhigh): remember it and let the caller re-send.
             if (sentEffort != null &&
@@ -1783,9 +1791,9 @@ class OpenAIProvider private constructor(
             com.openminis.app.debug.LLMRequestLog.add(
                 com.openminis.app.debug.LLMRequestLog.Entry(
                     provider = "openai",
-                    requestURL = request.url.toString(),
-                    requestHeaders = headerMap,
-                    requestBody = bodyStr,
+                    requestURL = if (chatCompletions) "/chat/completions" else "/responses",
+                    requestHeaders = emptyMap(),
+                    requestBody = """{"bodyLen":${bodyStr.length}}""",
                     durationMs = System.currentTimeMillis() - startTime,
                     responseStatusCode = response.code,
                 )
@@ -1843,6 +1851,7 @@ class OpenAIProvider private constructor(
         // the model to in-context-learn it (see T249 / T257 history).
         val reasoningAccum = StringBuilder()
         var sawReasoningField = false
+        val responsesReasoningItems = ResponsesReasoningPassback.Collector()
         // [T-android-think-prefix-stream] One parser per streaming turn. Handles
         // ALL models: a turn with no `<think>` prefix passes through verbatim, so
         // there is no vendor allowlist to keep in sync (the old `hasThinkTags`
@@ -1947,26 +1956,13 @@ class OpenAIProvider private constructor(
                 val event = try { JSONObject(payload) } catch (e: Exception) {
                     com.openminis.app.logging.AppLogger.warning(
                         "OpenAIProvider",
-                        "[T321] SSE JSON parse failed: ${e.message} payload=${payload.take(300)}"
+                        "[T321] SSE JSON parse failed: ${e.javaClass.simpleName} payloadLen=${payload.length}"
                     )
                     continue
                 }
-                // [T-android-vm-store-leak] Gated on DEBUG. This dumps the ENTIRE
-                // raw SSE payload for every event — ~8.5k lines and 1.4 MB in a
-                // 3-hour device log, 20% of the whole file. The `$payload`
-                // interpolation builds that string BEFORE logcat decides whether
-                // anything is listening, so a release build paid the allocation
-                // and the I/O in full. Note the T321 summary right below this
-                // deliberately logs only counts and lengths "never the actual
-                // delta text — keeps log volume bounded"; this line was quietly
-                // undoing that.
-                //
-                // NOT the cause of the stutter this was filed under (the log
-                // shows the heaviest SSE hour had ZERO of the blocking GCs), but
-                // it is real per-token overhead on the hot streaming path and
-                // does not belong in a shipped build.
+                // The frame can contain credentials, tool arguments and opaque replay items.
                 if (com.openminis.app.BuildConfig.DEBUG) {
-                    android.util.Log.d("ToolChain[Provider]", "RAW SSE: $payload")
+                    android.util.Log.d("ToolChain[Provider]", "SSE frame: payloadLen=${payload.length}")
                 }
                 sseEventCount++
 
@@ -2089,13 +2085,15 @@ class OpenAIProvider private constructor(
                         type == "response.output_item.done" -> {
                             val item = event.optJSONObject("item") ?: continue
                             val itemType = item.optString("type", "")
-                            if (itemType == "function_call") {
+                            if (itemType == "reasoning") {
+                                responsesReasoningItems.done(event)
+                            } else if (itemType == "function_call") {
                                 val itemId = item.optString("id", "")
                                 val acc = responsesToolCalls.remove(itemId) ?: continue
                                 val argsStr = item.optString("arguments", acc.args.toString())
                                 val args = try { JSONObject(argsStr) } catch (_: Exception) { JSONObject() }
                                 val combined = combineResponsesAPIIds(acc.callId, itemId)
-                                android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete (Responses) id=$combined name=${acc.name} args=${args.toString().take(300)}")
+                                android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete (Responses) argsLen=${argsStr.length}")
                                 send(LLMStreamChunk.ToolCallComplete(combined, acc.name, args))
                             }
                         }
@@ -2114,7 +2112,7 @@ class OpenAIProvider private constructor(
                                 ?: "response.failed with no error detail"
                             com.openminis.app.logging.AppLogger.error(
                                 "OpenAIProvider",
-                                "Responses API response.failed — code=$code message=$message"
+                                "Responses API response.failed — messageLen=${message.length}"
                             )
                             if (code == "server_error" || code == "rate_limit_exceeded") {
                                 // Transient family: retry on the same model
@@ -2228,6 +2226,11 @@ class OpenAIProvider private constructor(
                         }
                         type == "response.completed" -> {
                             val resp = event.optJSONObject("response")
+                            if (!sawFinishReason) resp?.let { completed ->
+                                responsesReasoningItems.complete(completed).forEach { item ->
+                                    send(LLMStreamChunk.ResponsesReasoningItem(item))
+                                }
+                            }
                             val status = resp?.optString("status", "")
                             // When the model emitted tool calls the API returns status=completed
                             // with no stop_reason; surface "tool_use" so the agent loop knows to
@@ -2458,7 +2461,7 @@ class OpenAIProvider private constructor(
             for ((_, acc) in toolCallAccumulators) {
                 if (acc.id.isNotEmpty() && acc.name.isNotEmpty()) {
                     val args = try { JSONObject(acc.args.toString()) } catch (_: Exception) { JSONObject() }
-                    android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete id=${acc.id} name=${acc.name} args=${args.toString().take(300)}")
+                    android.util.Log.d("ToolChain[Provider]", "→ ToolCallComplete argsLen=${acc.args.length}")
                     send(LLMStreamChunk.ToolCallComplete(acc.id, acc.name, args))
                 }
             }
@@ -2574,7 +2577,7 @@ class OpenAIProvider private constructor(
             val frames = e.stackTrace.take(3).joinToString(" | ") { "${it.className}.${it.methodName}:${it.lineNumber}" }
             com.openminis.app.logging.AppLogger.error(
                 "OpenAIProvider",
-                "[T321] stream parse exception: ${e.javaClass.simpleName}: ${e.message} @ $frames " +
+                "[T321] stream parse exception: ${e.javaClass.simpleName} @ $frames " +
                     "(events=$sseEventCount contentLen=$contentLen reasoningLen=$reasoningLen)"
             )
             // [FIX-261104-12] The watchdog's cancel surfaces here as an
@@ -3158,7 +3161,7 @@ class OpenAIProvider private constructor(
                     msg.role == LLMMessage.Role.ASSISTANT -> {
                         val obj = JSONObject()
                         obj.put("role", "assistant")
-                        if (echoReasoning) {
+                        if (echoReasoning && !ResponsesReasoningPassback.isEnvelope(msg.reasoningContent)) {
                             val rc = msg.reasoningContent
                             if (rc != null) {
                                 // Round-trip exactly what the server emitted,
@@ -3380,7 +3383,9 @@ class OpenAIProvider private constructor(
                 val obj = JSONObject()
                 obj.put("role", msg.role.value)
 
-                if (echoReasoning && msg.role == LLMMessage.Role.ASSISTANT) {
+                if (echoReasoning && msg.role == LLMMessage.Role.ASSISTANT &&
+                    !ResponsesReasoningPassback.isEnvelope(msg.reasoningContent)
+                ) {
                     val rc = msg.reasoningContent
                     if (rc != null) {
                         // Round-trip exactly what the server emitted (including "").
@@ -4253,15 +4258,8 @@ class OpenAIProvider private constructor(
         // user switched to the Responses API); Azure GPT-5.6+ / GPT-6 gets the
         // model + system prompt key that new chats share.
         if (sendsPromptCacheKey()) body.put("prompt_cache_key", promptCacheKey(messages, systemPrompt))
-        // T-responses-include: `include: ["reasoning.encrypted_content"]` is a
-        // ChatGPT-backend-only field. Third-party Responses-API-compatible
-        // proxies (non-OpenAI) don't recognize it and reject the request with
-        // 400. Mirrors iOS OpenAIAgentProvider.swift:404 which gates this
-        // strictly behind isCodexOAuth. OpenAI's first-party Responses API
-        // also accepts the field, so we keep it on for OAuth (Codex) only —
-        // the encrypted reasoning content is what lets the ChatGPT backend
-        // re-attach prior reasoning across turns without store=true.
-        if (isCodexOAuth) {
+        // Some compatible relays reject include. Keep their explicit extra-body override.
+        if (isCodexOAuth || (!isAzure && basePath.trimEnd('/') == "https://api.openai.com/v1")) {
             body.put("include", JSONArray().put("reasoning.encrypted_content"))
         }
         // Thinking level → Responses API `reasoning.effort`. Mirrors iOS
@@ -4416,9 +4414,13 @@ class OpenAIProvider private constructor(
         // [T-android-responses-toplevel-images] Same contract as
         // buildRequestBody: top-level images ride on the LAST user message.
         val lastUserIdx = messages.indexOfLast { it.role == LLMMessage.Role.USER }
+        val replayScope = responsesReplayScope()
         for ((msgIndex, msg) in messages.withIndex()) {
             val attachTopLevelImages =
                 msgIndex == lastUserIdx && msg.role == LLMMessage.Role.USER && imageParts.isNotEmpty()
+            if (msg.role == LLMMessage.Role.ASSISTANT) {
+                for (item in ResponsesReasoningPassback.wireItems(msg.reasoningContent, replayScope)) input.put(item)
+            }
             if (msg.contentParts.isNotEmpty()) {
                 when (msg.role) {
                     LLMMessage.Role.ASSISTANT -> {
@@ -4864,6 +4866,9 @@ class OpenAIProvider private constructor(
             "HTTP $statusCode: ${body.take(500)}"
         }
 
+        if (statusCode == 400 && ResponsesReasoningPassback.isContinuationContextRejection(message)) {
+            return LLMError.ProviderError(ResponsesReasoningPassback.REJECTION, httpStatus = statusCode)
+        }
         val transientCodes = setOf(500, 502, 503, 504, 529)
         if (statusCode in transientCodes) {
             // 503 with permanent failure indicators → ProviderError (trigger group fallback)
@@ -4968,35 +4973,35 @@ private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryL
         super.callStart(call)
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms callStart url=${call.request().url}"
+            "[${callTag(call)}] +${ms()}ms callStart"
         )
     }
 
     override fun proxySelectStart(call: Call, url: HttpUrl) {
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms proxySelectStart host=${url.host}"
+            "[${callTag(call)}] +${ms()}ms proxySelectStart"
         )
     }
 
     override fun proxySelectEnd(call: Call, url: HttpUrl, proxies: List<Proxy>) {
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms proxySelectEnd host=${url.host} chain=${proxies.joinToString(",") { it.toString() }}"
+            "[${callTag(call)}] +${ms()}ms proxySelectEnd proxyCount=${proxies.size}"
         )
     }
 
     override fun dnsStart(call: Call, domainName: String) {
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms dnsStart host=$domainName"
+            "[${callTag(call)}] +${ms()}ms dnsStart"
         )
     }
 
     override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms dnsEnd host=$domainName resolved=${inetAddressList.size} addrs=${inetAddressList.take(3).joinToString(",") { it.hostAddress ?: "?" }}"
+            "[${callTag(call)}] +${ms()}ms dnsEnd resolved=${inetAddressList.size}"
         )
     }
 
@@ -5004,7 +5009,7 @@ private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryL
         super.connectStart(call, inetSocketAddress, proxy)
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms connectStart target=$inetSocketAddress proxy=$proxy"
+            "[${callTag(call)}] +${ms()}ms connectStart proxyType=${proxy.type()}"
         )
     }
 
@@ -5030,7 +5035,7 @@ private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryL
     ) {
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms connectEnd target=$inetSocketAddress proxy=$proxy proto=$protocol"
+            "[${callTag(call)}] +${ms()}ms connectEnd proxyType=${proxy.type()} proto=$protocol"
         )
     }
 
@@ -5043,7 +5048,7 @@ private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryL
     ) {
         com.openminis.app.logging.AppLogger.warning(
             tag,
-            "[${callTag(call)}] +${ms()}ms connectFailed target=$inetSocketAddress proxy=$proxy proto=$protocol err=${ioe.javaClass.simpleName}:${ioe.message}"
+            "[${callTag(call)}] +${ms()}ms connectFailed proxyType=${proxy.type()} proto=$protocol err=${ioe.javaClass.simpleName}"
         )
     }
 
@@ -5055,7 +5060,7 @@ private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryL
         call.request().tag(CallWatchState::class.java)?.connection?.set(connection)
         com.openminis.app.logging.AppLogger.info(
             tag,
-            "[${callTag(call)}] +${ms()}ms connectionAcquired conn#$conn route=${connection.route()} proto=${connection.protocol()}"
+            "[${callTag(call)}] +${ms()}ms connectionAcquired conn#$conn proto=${connection.protocol()}"
         )
     }
 
@@ -5147,7 +5152,7 @@ private class OkHttpNetTraceListener : com.openminis.app.network.LlmCallSummaryL
         // earlier lines to localize the stall.
         com.openminis.app.logging.AppLogger.warning(
             tag,
-            "[${callTag(call)}] +${ms()}ms callFailed err=${ioe.javaClass.simpleName}:${ioe.message}"
+            "[${callTag(call)}] +${ms()}ms callFailed err=${ioe.javaClass.simpleName}"
         )
     }
 

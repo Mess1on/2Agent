@@ -2,6 +2,7 @@ package com.openminis.app.logging
 
 import com.openminis.app.ProductionSources
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -58,12 +59,16 @@ class LogHotPathTest {
     }
 
     @Test
-    fun `raw SSE payload logging stays debug-only`() {
+    fun `stream diagnostics record frame sizes but not payloads or request bodies`() {
         for (path in listOf("provider/openai/OpenAIProvider.kt", "provider/anthropic/AnthropicProvider.kt")) {
             val src = ProductionSources.read(path)
-            val at = src.indexOf("\"RAW SSE: \$payload\"")
+            val at = src.indexOf("SSE frame: payloadLen=\${payload.length}")
             assertTrue(path, at > 0)
             assertTrue(path, src.substring(0, at).takeLast(120).contains("if (com.openminis.app.BuildConfig.DEBUG) {"))
+            assertFalse(path, src.contains("RAW SSE: \$payload"))
+            assertFalse(path, src.contains("requestBody = bodyStr,"))
+            assertFalse(path, src.contains("responseBody = errorBody.take"))
+            assertFalse(path, src.contains("payload=\${payload.take"))
         }
     }
 }

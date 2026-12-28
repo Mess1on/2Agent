@@ -162,6 +162,7 @@ fun Flow<LLMStreamChunk>.failOnSilentEmptyCompletion(providerName: String): Flow
             is LLMStreamChunk.Text -> if (chunk.text.isNotEmpty()) sawContent = true
             is LLMStreamChunk.ThinkingDelta -> if (chunk.text.isNotEmpty()) sawContent = true
             is LLMStreamChunk.ReasoningContent -> if (chunk.content.isNotEmpty()) sawContent = true
+            is LLMStreamChunk.ResponsesReasoningItem -> sawContent = true
             is LLMStreamChunk.ToolUseStart,
             is LLMStreamChunk.ToolInputDelta,
             is LLMStreamChunk.ToolCallComplete,

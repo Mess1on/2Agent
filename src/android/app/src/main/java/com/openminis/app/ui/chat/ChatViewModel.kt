@@ -49,6 +49,7 @@ import com.openminis.app.data.repository.ProviderRepository
 import com.openminis.app.provider.DsmlLeak
 import com.openminis.app.provider.ImageBudget
 import com.openminis.app.provider.LLMProvider
+import com.openminis.app.provider.openai.ResponsesReasoningPassback
 import com.openminis.app.provider.ProviderFactory
 import com.openminis.app.provider.catalogMaxThinkingLevel
 import com.openminis.app.provider.withIdleTimeout
@@ -12341,9 +12342,7 @@ class ChatViewModel(
                     if (repairs.isNotEmpty()) {
                         AppLogger.warning(
                             "ToolPreflight",
-                            "[ToolRepair] REPAIRED tool=$name id=$id strategies=[${repairs.joinToString(", ")}] " +
-                                "argsKeys=[${args.keys().asSequence().toList().sorted().joinToString(",")}] " +
-                                "rawTail=<<<${toolInputChunkRings[id]?.lastOrNull()?.take(500) ?: ""}>>>"
+                            "[ToolRepair] REPAIRED repairs=${repairs.size} fields=${args.length()}"
                         )
                     }
                     // [T-truncated-args-visibility #119] Non-null when THIS call's
@@ -12496,17 +12495,8 @@ class ChatViewModel(
                         val chunkRing: List<String> = toolInputChunkRings.remove(id) ?: emptyList()
                         AppLogger.warning(
                             "ToolPreflight",
-                            "BLOCKED tool=$name id=$id reason=\"$preflightError\" " +
-                                "argsKeys=[${args.keys().asSequence().toList().sorted().joinToString(",")}] " +
-                                "chunkCount=${chunkRing.size} " +
-                                "lastChunk=<<<${chunkRing.lastOrNull()?.take(500) ?: ""}>>>"
+                            "BLOCKED fields=${args.length()} chunkCount=${chunkRing.size} lastLen=${chunkRing.lastOrNull()?.length ?: 0}"
                         )
-                        chunkRing.forEachIndexed { i, snap ->
-                            AppLogger.warning(
-                                "ToolPreflight",
-                                "  chunk[$i] bytes=${snap.toByteArray(Charsets.UTF_8).size} raw=<<<${snap.take(500)}>>>"
-                            )
-                        }
                         // English literal — string resource lookup intentionally
                         // avoided to keep this commit independent of any in-flight
                         // strings.xml refactor in other sessions. Promote to a
@@ -12844,7 +12834,11 @@ class ChatViewModel(
         val detail = when (actual) {
             is LLMError.InvalidApiKey -> "认证或授权失败，请检查提供商设置。"
             is LLMError.RateLimited -> "服务正在限流，请稍后再试。"
-            is LLMError.ProviderError -> if (actual.httpStatus in listOf(400,413,422)) "参数或上下文被服务拒绝，请检查输入。" else actual.detail.ifBlank { interruption.text }
+            is LLMError.ProviderError -> when {
+                actual.detail == ResponsesReasoningPassback.REJECTION -> actual.detail
+                actual.httpStatus in listOf(400,413,422) -> "参数或上下文被服务拒绝，请检查输入。"
+                else -> actual.detail.ifBlank { interruption.text }
+            }
             is LLMError.TransientError -> actual.detail.ifBlank { interruption.text }
             is com.openminis.app.provider.openai.StreamDeliveryUnknown -> actual.message ?: interruption.text
             else -> interruption.text
@@ -13663,6 +13657,10 @@ class ChatViewModel(
             // server-emitted value round-trips on the next request — DeepSeek V4
             // emits "" legitimately and fabricated text would be in-context-learned.
             var turnReasoningBlob: String? = null
+            // Responses API reasoning output items are opaque and must be
+            // replayed verbatim on the same model. Keep all complete items from
+            // this response; the user-visible summary remains separate.
+            val turnResponsesReasoningItems = mutableListOf<String>()
             // T321: capture finish_reason from LLMStreamChunk.Finished so we can
             // log it at turn-end alongside the empty-turn warning.
             var turnFinishReason: String? = null
@@ -13801,6 +13799,7 @@ class ChatViewModel(
                     dedupeCompleteCounts.clear()
                     inFlightRenamedId.clear()
                     turnReasoningBlob = null
+                    turnResponsesReasoningItems.clear()
                     turnFinishReason = null
                     turnRefusalCategory = null
                     turnRefusalExplanation = null
@@ -14497,6 +14496,9 @@ class ChatViewModel(
                         // the thinking panel is driven by ThinkingDelta events above.
                         turnReasoningBlob = chunk.content
                     }
+                    is LLMStreamChunk.ResponsesReasoningItem -> {
+                        turnResponsesReasoningItems += chunk.item
+                    }
                     is LLMStreamChunk.Finished -> {
                         // T321: stash for empty-turn diagnostic logging below.
                         turnFinishReason = chunk.stopReason
@@ -15019,8 +15021,11 @@ class ChatViewModel(
                     // group, as on iOS; other errors are unaffected.
                     val isDirectEntryOverflow = _selectedGroupId.value == null &&
                         ContextOverflowGuard.isContextOverflow(overflowErr?.httpStatus, overflowErr?.detail)
+                    // Changing providers cannot repair a missing stateless reasoning item.
+                    val isReasoningContinuationRejection = actual is LLMError.ProviderError &&
+                        actual.httpStatus == 400 && ResponsesReasoningPassback.isContinuationContextRejection(actual.detail)
                     val shouldFallback = !isDirectEntryOverflow && (isRateLimit || is5xx || isFallbackableError ||
-                        loopFallbackStrategy == com.openminis.app.data.model.FallbackStrategy.always)
+                        loopFallbackStrategy == com.openminis.app.data.model.FallbackStrategy.always) && !isReasoningContinuationRejection
                     // [T-android-fallback-chain-refill] Rebuild from the live
                     // group, excluding everything already tried in this streak,
                     // instead of popping a queue that can only shrink. The
@@ -15280,8 +15285,12 @@ class ChatViewModel(
             // `reasoning_content: ""` on non-thinking turns). Fall back to the
             // ThinkingDelta concatenation only when no blob arrived; in that case
             // an empty buffer becomes null (no field to round-trip).
-            val turnReasoningContent: String? = turnReasoningBlob
-                ?: turnThinking.toString().takeIf { it.isNotEmpty() }
+            val visibleReasoning = turnReasoningBlob ?: turnThinking.toString().takeIf { it.isNotEmpty() }
+            val turnReasoningContent = if (turnResponsesReasoningItems.isEmpty()) visibleReasoning else
+                ResponsesReasoningPassback.encode(
+                    turnResponsesReasoningItems, visibleReasoning,
+                    (currentProvider as? com.openminis.app.provider.openai.OpenAIProvider)?.responsesReplayScope(),
+                ) ?: visibleReasoning
 
             agentHistory.add(LLMMessage(
                 role = LLMMessage.Role.ASSISTANT,
@@ -15320,7 +15329,7 @@ class ChatViewModel(
                 // The leaked turn is removed from agentHistory and its thinking
                 // blocks from the bubble first, so the markup is never replayed
                 // to the model or persisted.
-                val dsmlReasoning = turnReasoningContent ?: turnThinking.toString()
+                val dsmlReasoning = visibleReasoning.orEmpty()
                 val dsmlMarker = DsmlLeak.marker(dsmlReasoning)
                 if (recovery?.handled != true && !managedGoal && dsmlMarker != null && DsmlLeak.isLeak(
                         turnHasText = EmptyTurnRecovery.turnHasText(turnText, allToolBlocks, turnStartBlockIndex),
@@ -21017,11 +21026,12 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             val inventoryFileUris = mutableListOf<Uri>()
             val inventoryFileNames = mutableListOf<String>()
 
-            if (entity.role == "assistant" && !entity.reasoningContent.isNullOrEmpty()) {
+            val restoredThinking = ResponsesReasoningPassback.displayText(entity.reasoningContent)
+            if (entity.role == "assistant" && restoredThinking.isNotEmpty()) {
                 blocks.add(AssistantBlock(
                     id = "thinking_restored_${entity.id}",
                     kind = "thinking",
-                    content = entity.reasoningContent,
+                    content = restoredThinking,
                     toolTitle = "Thinking",
                     toolStatus = ToolBlockStatus.SUCCESS,
                 ))
