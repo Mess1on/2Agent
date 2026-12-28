@@ -12123,19 +12123,19 @@ class ChatViewModel(
             taskControl.begin(turnGen,interactive && !isHelper,guard && (options.checkpoint || taskControl.goal.value?.status == "active"))
             var returned = false
             val core = selectedCore.value
-            val driver = if (core == ChatCore.MINIS) null else CoreRun(context, activeSessionId, core)
+            val driver = if (core == ChatCore.MINIS) null else CoreRun(context, core) { liveTurn.isLive(turnGen) }
             val view = if (core == ChatCore.FREEHAND && !isHelper) FreeHandContext(turnGen) else null
             if (view != null) workingView.set(view)
             try {
                 runAgentLoopBody(provider, systemPrompt, fallbackProviders, fallbackStrategy, prefill, turnGen, driver, options, allowed)
                 returned = true
             } finally {
-                withContext(NonCancellable) { taskControl.finish(turnGen, returned) }
+                driver?.close()
                 if (view != null) {
                     workingView.compareAndSet(view, null)
                     view.close()
                 }
-                driver?.close()
+                withContext(NonCancellable) { taskControl.finish(turnGen, returned) }
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             // [stop-diag] Logged and rethrown; behaviour unchanged.
@@ -13689,7 +13689,9 @@ class ChatViewModel(
             // unused call here sized it from the PREVIOUS turn's reported input
             // and logged that number — field log: "dynamicMaxTokens: 8730" while
             // the request went out with 16384. Removed.
-            driver?.model(fixedTools)
+            driver?.model(fixedTools, agentHistory.lastOrNull {
+                it.role == LLMMessage.Role.USER && it.contentParts.none { p -> p is AgentContentPart.ToolResult }
+            }?.content.orEmpty())
             val toolCalls = mutableListOf<Triple<String, String, JSONObject>>() // id, name, args
             // [T-android-gemini3-thoughtsig / #179] toolCallId -> Gemini 3.x
             // thoughtSignature for this turn's calls (null for other providers).

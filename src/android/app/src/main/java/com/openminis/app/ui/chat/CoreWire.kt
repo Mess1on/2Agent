@@ -8,8 +8,8 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
-/** Only claim the next provider-generated id once. All actual tool arguments,
- * validation and permissions stay in the host. No logs of protocol bodies. */
+/** Private bounded stdio. The engine returns only claims and receipts;
+ * never trust it to supply tool arguments or grant permission. */
 internal class CoreWire(private val process: Process, private val label: String,
                         private val deadline: Long = 30000L) : Closeable {
     private val closed = AtomicBoolean()
@@ -56,12 +56,8 @@ internal class CoreWire(private val process: Process, private val label: String,
         check(body.length <= 16777216) { "$label 消息过大，未执行新工具。" }
         withTimeoutOrNull(deadline) { sends.send(body); true } ?: throw IOException(failure)
     }
-    suspend fun expect(kind: String, id: String? = null) {
-        val event = withTimeoutOrNull(deadline) { events.receive() } ?: throw IOException(failure)
-        if(event.optString("type") != kind || (id != null && event.optString("id") != id)) {
-            throw IOException("$label 核心协议异常（等待 $kind），已停止，未重放。")
-        }
-    }
+    suspend fun receive(): JSONObject =
+        withTimeoutOrNull(deadline) { events.receive() } ?: throw IOException(failure)
     override fun close() {
         if (!closed.compareAndSet(false,true)) return
         sends.cancel(); events.cancel()

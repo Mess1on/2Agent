@@ -50,8 +50,8 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                     }
                 }
                 HorizontalDivider(Modifier.padding(vertical=10.dp))
-                Text("Android Chroot",style=MaterialTheme.typography.titleSmall)
-                Text("命令、终端和外部核心均需 Root 授权。使用手机工作目录，不再安装系统镜像。",style=MaterialTheme.typography.bodySmall)
+                Text("本机引擎",style=MaterialTheme.typography.titleSmall)
+                Text("Pi 和 FreeHand 使用应用内置运行时，启动核心无需 Root。命令和终端仍需 Chroot 授权。",style=MaterialTheme.typography.bodySmall)
                 if (!vm.isDraftSession || !vm.currentSessionId.startsWith("__new__")) {
                     var location by remember(vm) { mutableStateOf("") }
                     LaunchedEffect(vm.currentSessionId) {
@@ -69,15 +69,11 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                             try {
                                 for (core in listOf(ChatCore.FREEHAND, ChatCore.PI)) {
                                     val result = try {
-                                        val backend = CoreRun(vm.context, vm.currentSessionId.takeUnless { it.startsWith("__new__") } ?: "selfcheck", core).selfCheck()
+                                        val backend = CoreRun(vm.context, core).selfCheck()
                                         "通过 · $backend"
                                     } catch (e: CancellationException) { throw e }
-                                    catch (e: Exception) { com.openminis.app.sandbox.launchIssue(e) }
+                                    catch (e: Exception) { "启动或回执校验失败（${e.javaClass.simpleName}）" }
                                     report += "${core.label}：$result\n"
-                                    if (result.startsWith("SU-")) {
-                                        report += "未重复请求授权。"
-                                        break
-                                    }
                                 }
                             } finally { testing = false }
                         }

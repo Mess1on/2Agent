@@ -194,6 +194,7 @@ class ProviderAndRuntimeTests(unittest.TestCase):
             body = {"model": "m", "input": [{"role": "user", "content": "hi"}]}
             n = trace.request(body, "input", 1)
             trace.response(n, True, output=[{"type": "message", "content": "ok"}])
+            trace.close()  # Release file handles before Windows removes the temporary directory.
             reader = calltrace.Reader(trace.dir)
             self.assertTrue(reader.check(n))
             self.assertEqual(reader.body(n), body)
@@ -271,9 +272,11 @@ class ProviderAndRuntimeTests(unittest.TestCase):
             first = calltrace.Trace(directory)
             body = {"model": "m", "input": [{"role": "user", "content": "one"}]}
             one = first.request(body, "input", 1)
+            first.close()
             second = calltrace.Trace(directory)
             two = second.request({**body, "input": body["input"] + [{"role": "assistant", "content": "two"}]},
                                  "input", 2)
+            second.close()
             reader = calltrace.Reader(directory)
             self.assertTrue(reader.check(one))
             self.assertTrue(reader.check(two))

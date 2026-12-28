@@ -21,12 +21,20 @@ object AgentRuntime {
 
     @JvmStatic fun toolDir(context: Context): File = File(prepare(context), "bin")
 
-    @JvmStatic fun command(context: Context, pi: Boolean): String {
-        val base = prepare(context)
-        fun quote(name: String) = "'" + File(base, name).absolutePath.replace("'", "'\\''") + "'"
-        val exe = if (pi) "bin/node" else "bin/python3"
-        val script = if (pi) "cores/pi.mjs" else "cores/freehand.py"
-        return "exec ${quote(exe)} ${quote(script)}"
+    /** Only packaged, stdio-only adapters run as the app. No shell, workspace,
+     * user environment, credential files or user-supplied argv on this path. */
+    internal fun startCore(context: Context, pi: Boolean): Process {
+        val base = prepare(context, verify = true)
+        val exe = File(base, if (pi) "bin/node" else "bin/python3")
+        val script = File(base, if (pi) "cores/pi.mjs" else "cores/freehand.py")
+        val builder = ProcessBuilder(exe.absolutePath, script.absolutePath).directory(base)
+        builder.environment().apply {
+            clear()
+            put("PATH", "/system/bin")
+            put("LANG", "C.UTF-8")
+            put("PYTHONDONTWRITEBYTECODE", "1")
+        }
+        return SpawnSignalMask.start(builder)
     }
 
     private fun sha(input: InputStream): String {
@@ -61,14 +69,14 @@ object AgentRuntime {
         Files.deleteIfExists(file.toPath())
     }
 
-    @Synchronized private fun prepare(context: Context): File {
+    @Synchronized private fun prepare(context: Context, verify: Boolean = false): File {
         val root = File(context.noBackupFilesDir, "agent-runtime")
         val native = File(checkNotNull(context.applicationInfo.nativeLibraryDir))
         ready?.let {
             if (it.root == root && it.native == native) {
                 val now = System.nanoTime()
-                if (now - checkedAt in 0L..1_000_000_000L) return it.dir
-                if (it.valid(false)) { checkedAt = now; return it.dir }
+                if (!verify && now - checkedAt in 0L..1_000_000_000L) return it.dir
+                if (it.valid(verify)) { checkedAt = now; return it.dir }
             }
         }
         val index = context.assets.open("agent-runtime/runtime.txt").bufferedReader().use { it.readText() }

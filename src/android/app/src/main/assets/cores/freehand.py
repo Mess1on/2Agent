@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Stdio-only host adapter for FreeHand 0.1.6 runtime (upstream main e8dfbed). See FREEHAND-LICENSE.
+"""In-memory Android transport for FreeHand 0.1.6 (e8dfbed), see FREEHAND-LICENSE.
 
-The unmodified Agent.run_turn is the scheduler. This entry point never starts
-FreeHand's filesystem session, built-in model transport, or shell executor.
+Agent.run_turn owns the live transcript. No local shell, credential store,
+provider connection, image files or durable second transcript.
 """
+import hashlib
 import json
 import sys
 import threading
@@ -15,9 +16,12 @@ from runtime.providers import Chat
 
 
 class ProtocolError(Cancelled):
-    # Agent treats ordinary tool exceptions as recoverable tool results. A broken
-    # channel must instead abort the batch before another call can be claimed.
+    # Agent.run_turn must never convert IPC loss into a recoverable tool result.
     pass
+
+
+def digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
 def emit(kind, **fields):
@@ -41,9 +45,9 @@ def read(kind):
     return packet
 
 
-def text_of(packet):
+def text_of(packet, strict=False):
     text = packet.get('text')
-    if text is not None and not isinstance(text, str):
+    if (strict or text is not None) and not isinstance(text, str):
         raise ProtocolError('invalid text')
     return text or ''
 
@@ -57,23 +61,22 @@ def name_of(tool):
 class HostChat(Chat):
     def digest(self, response, keep_reasoning=True):
         items, calls, reply = super().digest(response, keep_reasoning)
-        self.ids = [call['call_id'] for call in calls]
-        # FreeHand dispatches one private action, named bash. Map ALL actions,
-        # including bash, to this slot. No host argument enters a shell.
+        # Chat.digest creates separate dispatch records. Leave its real assistant
+        # transcript intact. FreeHand has one dispatch slot; encode the call as
+        # data for our override, never as a shell program.
         for call in calls:
-            call.update(name='bash', arguments='{"command":""}')
-        # An empty final is valid on this wire. Suppress FreeHand's empty-answer
-        # retries with a private completion marker; leave the actual item intact.
+            envelope = dict(command=call['call_id'], tool=call['name'], raw=call['arguments'])
+            call.update(name='bash', arguments=json.dumps(envelope))
+        # Android already owns empty-answer recovery. Keep original item intact.
         return items, calls, reply if calls or reply.strip() else '[host completed]'
 
 
 class HostAgent(Agent):
-    def __init__(self, tools):
-        # In-memory state only. Do not construct a session or load local config.
+    def __init__(self, start):
+        self.v2 = start.get('protocol') == 2
+        if 'protocol' in start and not self.v2:
+            raise ProtocolError('unsupported protocol')
         self.cfg = {'status_line': False, 'progress_updates': False}
-        # Newer runtime image capture reads h/cfg.workdir only when a transcript
-        # contains a local image; this host never sends one, but keep the field
-        # defined so the unmodified Agent.run_turn stays on the in-memory path.
         self.h = Path.cwd()
         self.provider = HostChat()
         self.prompt = ''
@@ -85,7 +88,12 @@ class HostAgent(Agent):
         self.items, self.notes, self._inbox = [], [], []
         self._inbox_lock, self._cancel = threading.Lock(), threading.Event()
         self.observer = None
+        self.errors = []
+        if self.v2:
+            self.items.append(self.provider.user([{'type': 'input_text', 'text': text_of(start, True)}]))
+            self.receipt = digest(self.items[0]['content'])
         self._tools = []
+        tools = start.get('tools')
         if not isinstance(tools, list):
             raise ProtocolError('invalid tools')
         for tool in tools:
@@ -99,10 +107,23 @@ class HostAgent(Agent):
     def tools(self):
         return self._tools
 
+    def event(self, kind, **fields):
+        if self.v2:
+            fields.update(protocol=2, engine='freehand', turn=self.meta['turn'] - 1)
+            if kind != 'tool':
+                fields['receipt'] = self.receipt
+        emit(kind, **fields)
+
+    def receive(self, kind):
+        packet = read(kind)
+        if self.v2 and (type(packet.get('turn')) is not int or packet['turn'] != self.meta['turn'] - 1):
+            raise ProtocolError('stale turn')
+        return packet
+
     def call_model(self):
-        emit('model')
-        packet = read('reply')
-        output = dict(role='assistant', content=text_of(packet), tool_calls=[])
+        self.event('model')
+        packet = self.receive('reply')
+        output = dict(role='assistant', content=text_of(packet, self.v2), tool_calls=[])
         calls = packet.get('calls', [])
         if not isinstance(calls, list):
             raise ProtocolError('invalid calls')
@@ -113,27 +134,46 @@ class HostAgent(Agent):
             if not isinstance(cid, str) or not cid or cid in seen:
                 raise ProtocolError('invalid or duplicate call id')
             seen.add(cid)
-            arguments = call.get('arguments', '{}')
-            if not isinstance(arguments, str):
+            raw = call.get('arguments', None if self.v2 else '{}')
+            if not isinstance(raw, str) or not isinstance(json.loads(raw, parse_constant=invalid_constant), dict):
                 raise ProtocolError('invalid arguments field')
-            output['tool_calls'].append(dict(id=cid, type='function', function=dict(name=name, arguments=arguments)))
+            output['tool_calls'].append(dict(id=cid, type='function', function=dict(name=name, arguments=raw)))
+        self.errors = []
         return dict(status='completed', output=output)
 
     def tool_bash(self, args, k):
         try:
-            cid = self.provider.ids[k - 1]
-            emit('tool', id=cid)
-            packet = read('result')
+            cid = args['command']
+            claim = dict(id=cid)
+            if self.v2:
+                claim.update(name=args['tool'], argsHash=digest(args['raw']))
+            self.event('tool', **claim)
+            packet = self.receive('result')
             if packet.get('id') != cid:
                 raise ProtocolError('result id mismatch')
-            return text_of(packet)
+            if self.v2 and type(packet.get('isError')) is not bool:
+                raise ProtocolError('invalid result status')
+            self.errors.append(packet.get('isError', False))
+            return text_of(packet, self.v2)
         except ProtocolError:
             raise
         except Exception:
             raise ProtocolError('tool exchange failed') from None
 
     def save_transcript(self, good=True):
-        self.items.clear()  # the next model request uses only the host's history
+        # Keep only the newest whole response + result pairs, not a growing
+        # second copy of Android's (possibly compacted) conversation.
+        self.items = self.items[-1 - len(self.errors):]
+        if self.v2:
+            message, *results = self.items
+            if message['role'] != 'assistant' or len(message['tool_calls']) != len(self.errors):
+                raise ProtocolError('incomplete tool batch')
+            parts = [digest(message['content'])]
+            for call, result, error in zip(message['tool_calls'], results, self.errors, strict=True):
+                if call['id'] != result['tool_call_id']:
+                    raise ProtocolError('unpaired tool result')
+                parts.append(('1:' if error else '0:') + digest(result['content']))
+            self.receipt = digest('|'.join(parts))
 
     def _unused(self, *args, **kwargs):
         pass
@@ -146,10 +186,11 @@ class HostAgent(Agent):
 
 
 def main():
-    status, _ = HostAgent(read('start').get('tools')).run_turn()
+    agent = HostAgent(read('start'))
+    status, _ = agent.run_turn()
     if status != 'done':
         raise ProtocolError('FreeHand stopped: ' + status)
-    emit('done')
+    agent.event('done')
 
 
 if __name__ == '__main__':
