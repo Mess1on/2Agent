@@ -3,22 +3,23 @@ package com.openminis.app.ui.chat
 import android.content.Context
 
 /**
- * Per-kernel edits of the built-in prompts (Settings → Agent Runtime → 内置提示词).
+ * Per-kernel edits of the built-in prompt (Settings → Agent Runtime → 内置提示词).
  *
- * The three kernels Minis / FreeHand / Pi each keep their own entry. An absent or
- * blank entry means the project default ([CorePrompts.defaultFor]), so an untouched
- * install sends exactly the prompt it sent before. Only a main-chat turn uses an
- * override: sub-agent helpers keep the host prompt without the main chat's profile,
- * matching [CorePrompts.section].
+ * The three kernels Minis / FreeHand / Pi each keep their own entry. The editable
+ * text is the whole built-in prompt of that kernel: its execution profile plus the
+ * shared Android host prompt from [CorePrompts.builtIn]. An absent or blank entry
+ * means the project default ([CorePrompts.defaultFor]), so an untouched install
+ * sends exactly the prompt it sent before. Only a main-chat turn uses an override:
+ * sub-agent helpers keep the project prompt, matching [CorePrompts.section].
  */
 internal object CorePromptOverrides {
     private const val PREFS = "minis_core_prompts"
     private const val KEY_PREFIX = "prompt:"
 
-    /** Longest override accepted. Same order of magnitude as the shipped profiles. */
-    const val MAX_CHARS = 16_000
+    /** Longest override accepted. The shipped default is ~26k characters. */
+    const val MAX_CHARS = 60_000
 
-    /** The project's built-in prompt for [core] in the main chat. */
+    /** The project's default built-in prompt for [core] in the main chat. */
     fun defaultFor(core: ChatCore): String = CorePrompts.defaultFor(core)
 
     /** The stored override for [core], or null when the project default is in use. */
@@ -28,8 +29,8 @@ internal object CorePromptOverrides {
     /** True when the user has stored their own prompt for [core]. */
     fun isCustomized(context: Context, core: ChatCore): Boolean = saved(context, core) != null
 
-    /** Text that replaces the built-in prompt in the system prompt of a main-chat turn. */
-    fun profile(context: Context, core: ChatCore, helper: Boolean, default: String): String =
+    /** The built-in prompt the system prompt uses: the user's override, else [default]. */
+    fun builtIn(context: Context, core: ChatCore, helper: Boolean, default: String): String =
         resolve(saved(context, core), default, helper)
 
     /**
@@ -54,7 +55,7 @@ internal object CorePromptOverrides {
     }
 
     /**
-     * Pure rule behind [profile], separated so it can be unit tested without Android:
+     * Pure rule behind [builtIn], separated so it can be unit tested without Android:
      * helpers and blank/missing overrides keep [default]; a custom prompt replaces it
      * and ends with a blank line so the next prompt section still starts a paragraph.
      */

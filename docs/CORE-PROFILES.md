@@ -28,10 +28,10 @@ HostAgent 调度使用 Python FreeHand 0.1.6 runtime（上游 main `e8dfbed`）�
 
 ## 自定义内置提示词
 
-设置 → Agent Runtime → 内置提示词（`minis://settings/core-prompts`）可以分别编辑三个内核的内置提示词，默认值就是项目默认提示词：
+设置 → Agent Runtime → 内置提示词（`minis://settings/core-prompts`）可以分别编辑三个内核的**完整内置提示词**（内核专属文段 + 共享的 Android 宿主提示词），默认值就是项目默认提示词（按全部功能开启渲染）：
 
-- Minis：默认不追加专属文段（留空即使用宿主提示词）；填写并保存后，这段文字作为 Minis 内核的专属执行提示词加入系统提示词。
-- FreeHand：默认是 `CorePrompts.freeHand`。
-- Pi：默认是 `CorePrompts.pi`。
+- Minis：默认是宿主 Android 提示词（Minis 内核不另加专属文段）。
+- FreeHand：默认是 `[2Agent execution profile: FreeHand]` 文段 + 宿主 Android 提示词。
+- Pi：默认是 `[2Agent execution profile: Pi]` 文段 + 宿主 Android 提示词。
 
-修改保存在本机 `minis_core_prompts` SharedPreferences，只替换该内核的专属文段，人格（SOUL.md）、宿主说明、技能、记忆、MCP 与工具说明保持不变；子代理（helper）不使用主聊天的覆盖内容；保存后从下一轮对话起生效。「恢复默认」会删除该内核的覆盖项，回到项目默认提示词。
+宿主提示词 `CorePrompts.hostPrompt()` 已从 `ChatViewModel.buildSystemPrompt()` 移出，编辑页显示的默认内容与实际发送的一致；浏览器 / 记忆 / 委派 / user_ask 开关只影响未自定义时的项目默认文本。修改保存在本机 `minis_core_prompts` SharedPreferences，保存后只替换所编辑内核的整段内置提示词，人格（SOUL.md）、技能、MCP、记忆与运行信息仍由宿主追加；子代理（helper）不使用主聊天的覆盖内容；从下一轮对话起生效。「恢复默认」会删除该内核的覆盖项，回到项目默认提示词。

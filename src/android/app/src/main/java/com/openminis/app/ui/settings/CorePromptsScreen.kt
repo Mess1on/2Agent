@@ -34,10 +34,10 @@ import com.openminis.app.ui.components.MinisTextButton
  * Settings › Agent Runtime › 内置提示词.
  *
  * One editor per kernel (Minis / FreeHand / Pi). Each starts from the project's
- * built-in prompt ([CorePromptOverrides.defaultFor]); saving stores an override for
- * that kernel only, and 恢复默认 drops it again. Mirrors the Soul editor: the
- * built-in prompt stays the fallback, so an untouched install sends byte-for-byte
- * the same system prompt as before.
+ * built-in prompt ([CorePromptOverrides.defaultFor] = kernel profile + shared Android
+ * host prompt); saving stores an override for that kernel only, and 恢复默认 drops it
+ * again. Mirrors the Soul editor: the built-in prompt stays the fallback, so an
+ * untouched install sends byte-for-byte the same system prompt as before.
  */
 @Composable
 fun CorePromptsScreen(onBack: () -> Unit) {
@@ -94,6 +94,21 @@ fun CorePromptsScreen(onBack: () -> Unit) {
     }
 
     SettingsScaffold(title = "内置提示词", onBack = attemptBack) {
+        SettingsSection {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    "默认内容就是项目内置提示词（按全部功能开启渲染，未改动时与原版完全一致）。" +
+                        "保存后只替换所编辑内核的内置提示词，下一轮对话生效；" +
+                        "人格（SOUL.md）、技能、MCP、记忆与运行信息仍由宿主追加，子代理不受影响。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         for (core in cores) {
             val draft = drafts[core].orEmpty()
             val overLimit = draft.length > CorePromptOverrides.MAX_CHARS
@@ -110,15 +125,16 @@ fun CorePromptsScreen(onBack: () -> Unit) {
                     DocumentEditorField(
                         value = draft,
                         onValueChange = { drafts = drafts + (core to it) },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp),
                         textStyle = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = FontFamily.Monospace,
                         ),
-                        placeholder = corePlaceholder(core),
+                        placeholder = "输入${coreTitle(core)}的自定义提示词…",
                         contentPadding = PaddingValues(12.dp),
                         outlined = true,
-                        ownScroll = false,
-                        minHeight = 200.dp,
+                        ownScroll = true,
                     )
                     Spacer(Modifier.height(6.dp))
                     Row(
@@ -190,16 +206,8 @@ private fun coreTitle(core: ChatCore): String = when (core) {
     ChatCore.PI -> "Pi 内核"
 }
 
-private fun corePlaceholder(core: ChatCore): String = when (core) {
-    ChatCore.MINIS -> "项目默认：Minis 内核不追加专属文段，使用宿主内置提示词。可在此填写自定义提示词。"
-    else -> "输入 ${coreTitle(core)}的自定义提示词…"
-}
-
 private fun coreFooter(core: ChatCore): String = when (core) {
-    ChatCore.MINIS ->
-        "默认留空即使用项目内置的 Minis 宿主提示词；填写并保存后，这段文字作为 Minis 内核的专属执行提示词加入系统提示词。保存后从下一轮对话起生效，子代理不受影响。"
-    ChatCore.FREEHAND ->
-        "默认是项目内置的 FreeHand 执行提示词；修改并保存后替换该内核的专属提示词，人格、宿主说明、技能、记忆与工具说明保持不变。保存后从下一轮对话起生效，子代理不受影响。"
-    ChatCore.PI ->
-        "默认是项目内置的 Pi 执行提示词；修改并保存后替换该内核的专属提示词，人格、宿主说明、技能、记忆与工具说明保持不变。保存后从下一轮对话起生效，子代理不受影响。"
+    ChatCore.MINIS -> "默认：项目内置的 Minis 宿主提示词（Minis 内核不另加专属文段）。"
+    ChatCore.FREEHAND -> "默认：项目内置的 FreeHand 执行文段 + 共享的 Android 宿主提示词。"
+    ChatCore.PI -> "默认：项目内置的 Pi 执行文段 + 共享的 Android 宿主提示词。"
 }

@@ -8,13 +8,50 @@ import org.junit.Test
 /** Settings › Agent Runtime › 内置提示词: project defaults, per-kernel overrides, helper rule. */
 class CorePromptOverridesTest {
     @Test
-    fun projectDefaultsStayTheExistingBuiltInPrompts() {
-        assertEquals("", CorePrompts.defaultFor(ChatCore.MINIS))
-        assertTrue(CorePrompts.defaultFor(ChatCore.FREEHAND).contains("freehand_context"))
-        assertTrue(CorePrompts.defaultFor(ChatCore.PI).contains("<rules>"))
+    fun projectDefaultsAreTheWholeBuiltInPromptPerKernel() {
+        // Minis has no dedicated profile: its default is the shared host prompt.
+        val minis = CorePrompts.defaultFor(ChatCore.MINIS)
+        assertTrue(minis.startsWith("Use the phone's native Android tools proactively."))
+        assertTrue(minis.contains("Available tools:"))
+        assertTrue(minis.contains("Memory system (currently ENABLED):"))
+        assertTrue(minis.contains("android-a11y-cli"))
+        // FreeHand / Pi prepend their own execution profile to the same host prompt.
+        val freeHand = CorePrompts.defaultFor(ChatCore.FREEHAND)
+        assertTrue(freeHand.startsWith("[2Agent execution profile: FreeHand]"))
+        assertTrue(freeHand.contains("freehand_context"))
+        assertTrue(freeHand.endsWith(minis))
+        val pi = CorePrompts.defaultFor(ChatCore.PI)
+        assertTrue(pi.startsWith("[2Agent execution profile: Pi]"))
+        assertTrue(pi.contains("<rules>"))
+        assertTrue(pi.endsWith(minis))
         for (core in ChatCore.entries) {
-            assertEquals(CorePrompts.section(core, false), CorePrompts.defaultFor(core))
+            assertEquals(CorePrompts.defaultFor(core), CorePromptOverrides.resolve(null, CorePrompts.defaultFor(core), false))
         }
+    }
+
+    @Test
+    fun hostPromptStillFollowsTheOptionalSwitches() {
+        val all = CorePrompts.hostPrompt(browserEnabled = true, memoryOn = true, helper = false, userAsk = true, delegationOffered = true)
+        assertTrue(all.contains("browser_use: Web browsing"))
+        assertTrue(all.contains("- user_ask: Ask the user questions on an in-chat card."))
+        assertTrue(all.contains("Memory system (currently ENABLED):"))
+        assertTrue(all.contains("subagent_task"))
+        val off = CorePrompts.hostPrompt(browserEnabled = false, memoryOn = false, helper = false, userAsk = false, delegationOffered = false)
+        assertTrue(off.contains("Memory system (currently DISABLED):"))
+        assertTrue(!off.contains("browser_use: Web browsing"))
+        assertTrue(!off.contains("- user_ask:"))
+        assertTrue(!off.contains("Do NOT run minis-scheduled to delegate"))
+        // A helper gets the lookup-only memory notice and no main-chat profile.
+        val child = CorePrompts.builtIn(
+            ChatCore.FREEHAND,
+            helper = true,
+            browserEnabled = true,
+            memoryOn = true,
+            userAsk = false,
+            delegationOffered = false,
+        )
+        assertTrue(child.contains("memory_get is available for lookup only"))
+        assertTrue(!child.contains("[2Agent execution profile: FreeHand]"))
     }
 
     @Test
@@ -36,10 +73,17 @@ class CorePromptOverridesTest {
             custom + "\n\n",
             CorePromptOverrides.resolve(custom, CorePrompts.defaultFor(ChatCore.PI), false),
         )
-        // The other kernels keep their own default text.
-        for (core in listOf(ChatCore.MINIS, ChatCore.FREEHAND, ChatCore.PI)) {
-            assertEquals(CorePrompts.section(core, false), CorePromptOverrides.resolve(null, CorePrompts.defaultFor(core), false))
-        }
+        assertEquals(
+            custom + "\n\n",
+            CorePromptOverrides.resolve(custom, CorePrompts.defaultFor(ChatCore.MINIS), false),
+        )
+        // Each kernel's project default is its own text; the override only replaces
+        // the default handed to resolve(), never another kernel's prompt.
+        val defaults = ChatCore.entries.map { CorePrompts.defaultFor(it) }
+        assertEquals(3, defaults.toSet().size)
+        assertTrue(CorePrompts.defaultFor(ChatCore.MINIS).startsWith("Use the phone's native Android tools proactively."))
+        assertTrue(CorePrompts.defaultFor(ChatCore.FREEHAND).startsWith("[2Agent execution profile: FreeHand]"))
+        assertTrue(CorePrompts.defaultFor(ChatCore.PI).startsWith("[2Agent execution profile: Pi]"))
     }
 
     @Test
@@ -56,8 +100,18 @@ class CorePromptOverridesTest {
     @Test
     fun editorSendPathAndDeepLinkAreWired() {
         val vm = ProductionSources.read("ui/chat/ChatViewModel.kt")
-        assertTrue(vm.contains("val profile = CorePromptOverrides.profile("))
-        assertTrue(vm.contains("CorePrompts.section(selectedCore.value, isHelper),"))
+        assertTrue(vm.contains("val builtInPrompt = CorePrompts.builtIn("))
+        assertTrue(vm.contains("val base = identitySection + CorePromptOverrides.builtIn("))
+        assertTrue(!vm.contains("val base = identitySection + profile +"))
+
+        val prompts = ProductionSources.read("ui/chat/CorePrompts.kt")
+        for (marker in listOf(
+            "fun section(core: ChatCore, helper: Boolean)",
+            "internal fun defaultFor(core: ChatCore): String = builtIn(",
+            "fun builtIn(",
+            "fun hostPrompt(",
+            "\"\"\"Use the phone's native Android tools proactively.",
+        )) assertTrue(marker, prompts.contains(marker))
 
         val screen = ProductionSources.read("ui/settings/CorePromptsScreen.kt")
         for (marker in listOf(
