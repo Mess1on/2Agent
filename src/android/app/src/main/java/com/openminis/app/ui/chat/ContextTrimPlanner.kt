@@ -311,7 +311,13 @@ internal object ContextTrimPlanner {
         val skeleton = n < skB
         val shrink = n < shB
         var msg = m
-        if (n < rB && m.role == LLMMessage.Role.ASSISTANT && !m.reasoningContent.isNullOrEmpty()) {
+        // Keep Responses encrypted reasoning items intact.  Stripping the
+        // display summary is safe for Chat Completions/Anthropic, but deleting
+        // the encrypted item makes the next store=false continuation invalid.
+        if (n < rB && m.role == LLMMessage.Role.ASSISTANT &&
+            !m.reasoningContent.isNullOrEmpty() &&
+            !com.openminis.app.provider.openai.ResponsesReasoningPassback.isEnvelope(m.reasoningContent)
+        ) {
             msg = msg.copy(reasoningContent = "")
         }
         if (!skeleton && !shrink) return msg

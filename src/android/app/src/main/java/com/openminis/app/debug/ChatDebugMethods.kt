@@ -166,7 +166,9 @@ internal object ChatDebugMethods {
             obj.put("tokenUsage", try { JSONObject(it) } catch (_: Exception) { it })
         }
         if (includeReasoning) {
-            obj.put("reasoningContent", m.reasoningContent ?: JSONObject.NULL)
+            obj.put("reasoningContent", m.reasoningContent?.let {
+                com.openminis.app.provider.openai.ResponsesReasoningPassback.displayText(it)
+            } ?: JSONObject.NULL)
         }
         return obj
     }

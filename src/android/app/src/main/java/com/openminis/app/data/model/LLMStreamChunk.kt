@@ -25,6 +25,11 @@ sealed class LLMStreamChunk {
      *  echoed back on subsequent turns to preserve the model's chain of thought. */
     data class ReasoningContent(val content: String) : LLMStreamChunk()
 
+    /** Complete encrypted reasoning output item from the Responses API. */
+    class ResponsesReasoningItem(val item: String) : LLMStreamChunk() {
+        override fun toString() = "ResponsesReasoningItem(redacted)"
+    }
+
     /** Tool use streaming events */
     data class ToolUseStart(val id: String, val name: String) : LLMStreamChunk()
     data class ToolInputDelta(val id: String, val accumulated: String) : LLMStreamChunk()

@@ -66,7 +66,7 @@ class ScheduledPrefillWiringTest {
         // on the non-scripted branch.
         val elseBranch = branch.substringAfter("} else {")
         assertTrue(elseBranch.contains("currentProvider.streamMessage("))
-        assertTrue(elseBranch.contains("recordContextDispatch(outboundHistory, currentProvider.model)"))
+        assertTrue(elseBranch.contains("recordContextDispatch(outboundHistory, currentProvider)"))
         assertTrue(elseBranch.contains("appendPersonaReminderToHistory(lastContextTokens)"))
     }
 

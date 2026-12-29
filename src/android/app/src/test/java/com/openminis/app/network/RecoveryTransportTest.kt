@@ -31,6 +31,20 @@ class RecoveryTransportTest {
     @After fun close() = server.shutdown()
     private fun transport(base: OkHttpClient = client) = RecoveryTransport(c, { base }, 3000, 3000, 3000)
 
+    @Test fun continuationRejectionAfterHeadersDoesNotBecomeInterruption() = runBlocking {
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+            "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"missing reasoning context\"}}}\n\n"))
+        val result = runCatching {
+            transport().run(request) { response, attempt ->
+                RecoveryStream(false, emptyList(), c, attempt, { error("unexpected usage") }) {}
+                    .read(response.body!!.charStream().buffered())
+            }
+        }
+        assertTrue(com.openminis.app.provider.openai.ResponsesReasoningPassback.isRejection(requireNotNull(result.exceptionOrNull())))
+        assertNull(c.manualReason)
+        assertEquals(1, server.requestCount)
+        assertEquals(1, c.exchanges)
+    }
     @Test fun noRedirectOr503FollowUp() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(503).setHeader("Retry-After", "0"))
         server.enqueue(MockResponse().setBody("unexpected"))

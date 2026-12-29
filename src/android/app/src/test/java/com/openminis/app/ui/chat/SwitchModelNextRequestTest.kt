@@ -81,7 +81,7 @@ class SwitchModelNextRequestTest {
 
     @Test
     fun `calibration and overflow are scored against the model the request went to`() {
-        assertTrue(vm.contains("recordContextDispatch(outboundHistory, currentProvider.model)"))
+        assertTrue(vm.contains("recordContextDispatch(outboundHistory, currentProvider)"))
         val calibrate = vm.substringAfter("private fun calibrateContextSize(").substringBefore("private fun noteContextOverflow(")
         assertTrue(calibrate.contains("val model = lastDispatchModel?.id ?: currentModel?.id"))
         val overflow = vm.substringAfter("private fun noteContextOverflow(").substringBefore("private fun seedContextCalibration(")

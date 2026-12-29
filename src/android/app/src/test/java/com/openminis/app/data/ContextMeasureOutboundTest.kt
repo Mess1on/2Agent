@@ -323,7 +323,7 @@ class ContextMeasureOutboundTest {
         assertEquals(2, vm.split("val m = contextMeasurement()\n        val tokens = m.measured").size - 1)
         assertFalse(vm.contains("private var lastTurnContextTokensStale"))
         // [T-ctx-count-reasoning] Replayed reasoning is part of the measured history.
-        assertTrue(vm.contains("val history = ContextSizeMeter.estimateTokens(effectiveAgentHistoryUncounted(), reasoningEchoed())"))
+        assertTrue(vm.contains("val history = estimateHistory(effectiveAgentHistoryUncounted())"))
         assertTrue(vm.contains("ContextSizeMeter.calibrated(history + contextFixedTokens, ratio)"))
 
         // In-loop: progress-gated retry; everything else goes through the
@@ -335,7 +335,7 @@ class ContextMeasureOutboundTest {
         val loop = vm.substring(vm.indexOf("suspend fun runAgentLoop"))
         // [T-ctx-builder] Recorded in RequestContextBuilder.build's onOutbound hook, which runs on
         // the outbound (pre-budget) history before the budget stage.
-        val record = loop.indexOf("dispatchInputTokens = recordContextDispatch(outboundHistory, currentProvider.model)")
+        val record = loop.indexOf("dispatchInputTokens = recordContextDispatch(outboundHistory, currentProvider)")
         val send = loop.indexOf("currentProvider.streamMessage(")
         assertTrue("dispatch recorded before the provider call", record in 1 until send)
         // [T-scheduled-tool-prefill] One level deeper: the provider request now

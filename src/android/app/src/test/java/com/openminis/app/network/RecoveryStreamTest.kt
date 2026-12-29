@@ -67,6 +67,29 @@ class RecoveryStreamTest {
         assertEquals("c|fc_x", chunks.filterIsInstance<LLMStreamChunk.ToolCallComplete>().single().id)
         assertEquals(LLMStreamChunk.Finished("tool_use"), chunks.last())
     }
+    @Test fun rejectionIsNotAnInterruptedOrExecutableStream() {
+        val start = """{"type":"response.created","response":{"id":"r"}}"""
+        val err = """{"message":"missing reasoning context","code":"invalid_request_error"}"""
+        for (event in listOf("""{"type":"response.failed","response":{"error":$err}}""",
+            """{"type":"error","error":$err}""", """{"type":"error","message":"缺失完整推理上下文"}""")) {
+            val failure = run(false, start, added, done, event)
+            assertTrue(com.openminis.app.provider.openai.ResponsesReasoningPassback.isRejection(requireNotNull(failure)))
+            notExecutable()
+        }
+    }
+
+    @Test fun completedEncryptedItemsArePairedOnceAndNotShownAsText() {
+        val reasoning = """{"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}"""
+        val saved = """{"type":"response.output_item.done","output_index":0,"item":$reasoning}"""
+        val finish = """{"type":"response.completed","response":{"status":"completed","output":[$reasoning]}}"""
+        assertNull(run(false, saved, finish))
+        assertEquals(1, chunks.filterIsInstance<LLMStreamChunk.ResponsesReasoningItem>().size)
+        assertTrue(chunks.none { it.toString().contains("opaque") })
+        assertNull(run(false, saved, added, done, completed.replace("[$item]", "[$reasoning,$item]")))
+        assertEquals(1, chunks.filterIsInstance<LLMStreamChunk.ResponsesReasoningItem>().size)
+        assertEquals("c|fc_x", chunks.filterIsInstance<LLMStreamChunk.ToolCallComplete>().single().id)
+    }
+
     @Test fun strictObjectsOnly() {
         for (bad in listOf("[]", "{} garbage", "{'a':1}", "{a:1}", "{\"a\":01}", "{\"a\":true,}", "{\"a\":1,\"\\u0061\":2}", "{\"x\":1e900}", "{\"x\":/*ok*/1}")) {
             assertTrue(runCatching { RecoveryJson(bad).parse() }.isFailure)

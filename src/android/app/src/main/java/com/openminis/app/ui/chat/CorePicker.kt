@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,13 +23,15 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
     var report by remember(vm) { mutableStateOf("") }
     val compacting by vm.isCompacting.collectAsState()
     val running = streaming || testing || compacting
-    var next by remember(vm) { mutableStateOf(active) }
+    var next by remember(vm, active) { mutableStateOf(active) }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("核心与运行环境") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("当前对话", style=MaterialTheme.typography.labelLarge, color=MaterialTheme.colorScheme.primary)
+                val route = if (active == ChatCore.PI) " · Chroot" else ""
+                val pending = if (next != active) "（选择尚未应用）" else ""
+                Text("当前对话：${active.label}$route$pending", style=MaterialTheme.typography.labelLarge, color=MaterialTheme.colorScheme.primary)
                 Column(Modifier.selectableGroup()) {
                     ChatCore.entries.forEach { item ->
                         Row(Modifier.fillMaxWidth().heightIn(min=60.dp).selectable(
@@ -50,8 +51,8 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                     }
                 }
                 HorizontalDivider(Modifier.padding(vertical=10.dp))
-                Text("Android Chroot",style=MaterialTheme.typography.titleSmall)
-                Text("命令、终端和外部核心均需 Root 授权。使用手机工作目录，不再安装系统镜像。",style=MaterialTheme.typography.bodySmall)
+                Text("本机引擎",style=MaterialTheme.typography.titleSmall)
+                Text("Pi 仅通过 Android Chroot 启动，需 Root 授权建立环境，随后以应用身份运行。FreeHand 保持直启。双核自检会启动 Pi。",style=MaterialTheme.typography.bodySmall)
                 if (!vm.isDraftSession || !vm.currentSessionId.startsWith("__new__")) {
                     var location by remember(vm) { mutableStateOf("") }
                     LaunchedEffect(vm.currentSessionId) {
@@ -68,16 +69,14 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                         scope.launch {
                             try {
                                 for (core in listOf(ChatCore.FREEHAND, ChatCore.PI)) {
+                                    val sid = vm.currentSessionId.takeUnless { it.isBlank() || it.startsWith("__new__") } ?: "selfcheck"
+                                    val run = CoreRun(vm.context, core, sid)
                                     val result = try {
-                                        val backend = CoreRun(vm.context, vm.currentSessionId.takeUnless { it.startsWith("__new__") } ?: "selfcheck", core).selfCheck()
-                                        "通过 · $backend"
+                                        "通过 · ${run.selfCheck()}"
                                     } catch (e: CancellationException) { throw e }
-                                    catch (e: Exception) { com.openminis.app.sandbox.launchIssue(e) }
-                                    report += "${core.label}：$result\n"
-                                    if (result.startsWith("SU-")) {
-                                        report += "未重复请求授权。"
-                                        break
-                                    }
+                                    catch (e: Exception) { "失败 · ${run.diagnostic(e)}" }
+                                    val method = if (core == ChatCore.PI) "Chroot" else "直启"
+                                    report += "${core.label}（$method）：$result\n"
                                 }
                             } finally { testing = false }
                         }
@@ -88,7 +87,7 @@ internal fun CorePicker(vm: ChatViewModel, onClose: () -> Unit) {
                 Text(if(streaming || compacting) "请等当前任务结束后再切换。" else "切换时同步更换执行指令，沿用历史、人格、模型、技能和工作区。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
             }
         },
-        confirmButton = { TextButton(enabled=!running,onClick={ if(vm.saveChatCore(next,true)) onClose() }) { Text("应用") } },
+        confirmButton = { TextButton(enabled=!running,onClick={ if(vm.saveChatCore(next)) onClose() }) { Text("应用") } },
         dismissButton = { TextButton(onClick=onClose) { Text("取消") } }
     )
 }

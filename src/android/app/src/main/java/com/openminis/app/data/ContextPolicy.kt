@@ -296,7 +296,11 @@ object ContextSizeMeter {
         // `"reasoning_content":""`. Null is not sent. (The estimate cache key
         // already tells "" from null: `|rc0` vs `|rc-1`.)
         val reasoning = if (includeReasoning && message.role == LLMMessage.Role.ASSISTANT) {
-            message.reasoningContent?.let { estimateWireTokens(it) + REASONING_FIELD_OVERHEAD } ?: 0
+            // A Responses envelope becomes an empty placeholder on Chat/Anthropic.
+            message.reasoningContent?.let {
+                if (com.openminis.app.provider.openai.ResponsesReasoningPassback.isEnvelope(it)) REASONING_FIELD_OVERHEAD
+                else estimateWireTokens(it) + REASONING_FIELD_OVERHEAD
+            } ?: 0
         } else {
             0
         }
@@ -313,6 +317,29 @@ object ContextSizeMeter {
      */
     fun estimateTokens(messages: List<LLMMessage>, includeReasoning: Boolean = false): Int =
         messages.sumOf { estimateCached(it, includeReasoning) }
+
+    /** Responses resends typed items, not the envelope, its display copy or a
+     * different session's ciphertext. Cache the surcharge without retaining raw data. */
+    internal fun estimateForProvider(messages: List<LLMMessage>, echo: Boolean, scope: String?): Int {
+        if (scope == null) return estimateTokens(messages, echo)
+        return messages.sumOf { message ->
+            val raw = message.reasoningContent
+            val extra = if (message.role == LLMMessage.Role.ASSISTANT && raw != null &&
+                com.openminis.app.provider.openai.ResponsesReasoningPassback.isEnvelope(raw)) {
+                replayCost(raw, scope)
+            } else 0
+            estimateCached(message, false) + extra
+        }
+    }
+
+    private val replayCosts = java.util.WeakHashMap<String, Pair<String, Int>>()
+    private fun replayCost(raw: String, scope: String): Int {
+        synchronized(replayCosts) { replayCosts[raw]?.let { if (it.first == scope) return it.second } }
+        val cost = com.openminis.app.provider.openai.ResponsesReasoningPassback.wireItems(raw, scope)
+            .sumOf { estimateTokens(it.toString()) + 1 }
+        synchronized(replayCosts) { replayCosts[raw] = scope to cost }
+        return cost
+    }
 
     private fun estimateCached(message: LLMMessage, includeReasoning: Boolean = false): Int {
         val id = message.dbMessageId ?: return estimateTokens(message, includeReasoning)

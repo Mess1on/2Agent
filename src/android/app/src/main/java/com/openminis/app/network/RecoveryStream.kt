@@ -24,11 +24,13 @@ internal class RecoveryStream(
     private val think = ThinkPrefixStreamParser()
     private val reasoning = StringBuilder()
     private var sawReasoning = false
+    private var completedReasoning = false
     private var visible = false
     private var refusal = false
     private var reason: String? = null
     private var streamId: String? = null
     private var verified = emptyList<LLMStreamChunk.ToolCallComplete>()
+    private val responsesReasoningItems = com.openminis.app.provider.openai.ResponsesReasoningPassback.Collector()
 
     private fun output() {
         if (!ctx.output) { ctx.output = true; ctx.record(Stage.OUTPUT) }
@@ -101,18 +103,27 @@ internal class RecoveryStream(
                 }
             }
             "response.completed" -> {
-                verified = batch.finishResponses(requireNotNull(resp))
+                val completed = requireNotNull(resp)
+                verified = batch.finishResponses(completed)
                 require(!refusal || verified.isEmpty())
+                // With store=false the next request must carry the complete
+                // encrypted reasoning output item. Use the same collector as
+                // the raw parser so done/completed delivery is deduplicated.
+                responsesReasoningItems.complete(completed).forEach { item ->
+                    completedReasoning = true
+                    send(LLMStreamChunk.ResponsesReasoningItem(item))
+                }
                 reason = when {
                     refusal -> "refusal"
                     verified.isNotEmpty() -> "tool_use"
                     else -> "stop"
                 }
-                resp.optJSONObject("usage")?.let { send(LLMStreamChunk.Usage(usage(it))) }
+                completed.optJSONObject("usage")?.let { send(LLMStreamChunk.Usage(usage(it))) }
             }
             "response.failed", "response.cancelled", "response.canceled", "error" -> error("stream failed")
             else -> {
                 require(type.startsWith("response.") && !type.startsWith("response.custom_tool_call"))
+                if (type == "response.output_item.done") responsesReasoningItems.done(event)
                 batch.responseEvent(event, type)
                 if (batch.pending) output()
             }
@@ -154,6 +165,7 @@ internal class RecoveryStream(
                 break
             }
             val event = RecoveryJson(payload).parse()
+            if (!chat) com.openminis.app.provider.openai.ResponsesReasoningPassback.rejectFailedEvent(event, kind)
             require(event.isNull("error") && kind != "error")
             val type = if (chat) "message" else event.stringField("type")
             require(kind.isEmpty() || kind == "message" || kind == type)
@@ -178,7 +190,7 @@ internal class RecoveryStream(
         // tool result. That is a complete stream, not a transport/protocol
         // failure; let the VM's existing empty-turn policy decide what to do.
         require(
-            visible || reasoning.isNotEmpty() || verified.isNotEmpty() ||
+            visible || reasoning.isNotEmpty() || completedReasoning || verified.isNotEmpty() ||
                 reason == "content_filter" || reason == "refusal" || reason == "length",
         )
         for (call in verified) {

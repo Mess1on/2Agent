@@ -120,8 +120,10 @@ class ContextTrimWiringTest {
 
     @Test
     fun `measurement and dispatch count replayed reasoning and see the frozen trim`() {
-        assertTrue(vm.contains("val history = ContextSizeMeter.estimateTokens(effectiveAgentHistoryUncounted(), reasoningEchoed())"))
-        assertTrue(vm.contains("lastDispatchEstimate = ContextSizeMeter.estimateTokens(history, reasoningEchoed()) + contextFixedTokens"))
+        assertTrue(vm.contains("val history = estimateHistory(effectiveAgentHistoryUncounted())"))
+        assertTrue(vm.contains("lastDispatchEstimate = estimateHistory(history, serving) + contextFixedTokens"))
+        assertTrue(vm.contains("ContextSizeMeter.estimateForProvider(history,"))
+        assertTrue(vm.contains("replayScope(serving)"))
         assertTrue(vm.contains("applyFrozenTrim(RequestContextBuilder.compacted(agentHistory, currentCompaction(), COMPACT_KEEP_RECENT_USER_TURNS))"))
         assertTrue("requests carry the same trim", vm.contains("trim = ::applyFrozenTrim,"))
         assertTrue(vm.contains("dropOrphanedToolParts(input.trim(compacted("))

@@ -269,7 +269,9 @@ object SessionExporter {
                     put("parts", clean)
                     put("createdAt", iso(row.createdAt))
                     row.tokenUsage?.let { raw -> runCatching { JSONObject(raw) }.getOrNull()?.let { put("tokenUsage", it) } }
-                    row.reasoningContent?.takeIf { it.isNotEmpty() }?.let { put("reasoning", it) }
+                    row.reasoningContent?.takeIf { it.isNotEmpty() }?.let {
+                        put("reasoning", com.openminis.app.provider.openai.ResponsesReasoningPassback.displayText(it))
+                    }
                 }
                 if (!firstMsg) out.write(",\n")
                 firstMsg = false

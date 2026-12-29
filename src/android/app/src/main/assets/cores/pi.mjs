@@ -915,8 +915,8 @@ function resolveUri(ref, base) {
   }
 }
 function documentOf(uri) {
-  const hash = uri.indexOf("#");
-  return hash < 0 ? uri : uri.slice(0, hash);
+  const hash2 = uri.indexOf("#");
+  return hash2 < 0 ? uri : uri.slice(0, hash2);
 }
 
 // node_modules/@earendil-works/pi-schema/dist/shared.js
@@ -3743,13 +3743,19 @@ async function emitToolResultMessage(toolResultMessage, emit2) {
 var input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
 var lines = input[Symbol.asyncIterator]();
 var object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+var hash = (s) => process.getBuiltinModule("node:crypto").createHash("sha256").update(s).digest("hex");
 var ProtocolError = class extends Error {
 };
 function check(ok, message) {
   if (!ok) throw new ProtocolError(message);
 }
+var turn = 0;
+var v2 = false;
+var exchanged = false;
+var receipt;
 function emit(type, fields = {}) {
-  process.stdout.write(JSON.stringify({ type, ...fields }) + "\n");
+  const stamp = v2 ? { protocol: 2, engine: "pi", turn } : {};
+  process.stdout.write(JSON.stringify({ type, ...stamp, ...fields }) + "\n");
 }
 async function read(type) {
   const { done, value } = await lines.next();
@@ -3761,44 +3767,65 @@ async function read(type) {
     throw new ProtocolError("invalid JSON");
   }
   check(object(packet) && packet.type === type, `expected ${type}`);
+  if (v2) check(packet.turn === turn, "stale turn");
   return packet;
 }
 function textOf(packet) {
-  check(packet.text == null || typeof packet.text === "string", "invalid text");
+  check(typeof packet.text === "string" || !v2 && packet.text == null, "invalid text");
   return packet.text ?? "";
 }
 var tools = /* @__PURE__ */ new Map();
-function proxy(name, description = "") {
+var rawCalls = /* @__PURE__ */ new Map();
+function proxy(name, description = "", schema = {}) {
   check(typeof name === "string" && name.length, "invalid tool name");
   if (!tools.has(name)) tools.set(name, {
+    // The host repairs nested JSON and handles missing fields as tool results.
+    // Validate the object here without letting Pi coerce the provider's data.
     name,
     label: name,
     description,
     parameters: { type: "object", properties: {} },
-    async execute(id) {
-      emit("tool", { id });
+    hostSchema: schema,
+    async execute(id, args) {
+      const call = rawCalls.get(id);
+      check(call?.name === name && object(args), "call mismatch");
+      emit("tool", v2 ? { id, name, argsHash: hash(call.raw) } : { id });
       const packet = await read("result");
       check(packet.id === id, "result id mismatch");
-      return { content: [{ type: "text", text: textOf(packet) }], details: {} };
+      if (v2) check(typeof packet.isError === "boolean", "invalid result status");
+      const text = textOf(packet);
+      rawCalls.delete(id);
+      exchanged = true;
+      return { content: [{ type: "text", text }], isError: packet.isError === true, details: {} };
     }
   });
 }
 var context = { messages: [], tools: [] };
 var model = { id: "host", api: "host", provider: "host" };
-async function hostStream() {
-  emit("model");
+async function hostStream(_, request) {
+  if (v2) {
+    if (!turn) receipt = hash(request.messages.find((m) => m.role === "user").content);
+    emit("model", { receipt });
+  } else emit("model");
   const reply = await read("reply");
   const text = textOf(reply);
   const calls = reply.calls === void 0 ? [] : reply.calls;
-  check(Array.isArray(calls), "invalid calls");
-  const ids = /* @__PURE__ */ new Set();
+  check(Array.isArray(calls) && rawCalls.size === 0, "invalid calls");
   const content = text ? [{ type: "text", text }] : [];
   for (const call of calls) {
-    check(object(call) && typeof call.id === "string" && call.id.length && !ids.has(call.id), "invalid or duplicate call id");
-    ids.add(call.id);
-    check(call.arguments === void 0 || typeof call.arguments === "string", "invalid arguments field");
+    check(object(call) && typeof call.id === "string" && call.id.length && !rawCalls.has(call.id), "invalid or duplicate call id");
+    check(typeof call.arguments === "string" || !v2 && call.arguments === void 0, "invalid arguments field");
+    const raw = call.arguments ?? "{}";
+    let args;
+    try {
+      args = JSON.parse(raw);
+    } catch {
+      throw new ProtocolError("invalid arguments");
+    }
+    check(object(args), "expected argument object");
     proxy(call.name);
-    content.push({ type: "toolCall", id: call.id, name: call.name, arguments: {} });
+    rawCalls.set(call.id, { name: call.name, raw });
+    content.push({ type: "toolCall", id: call.id, name: call.name, arguments: args });
   }
   context.tools.splice(0, context.tools.length, ...tools.values());
   const stopReason = calls.length ? "toolUse" : "stop";
@@ -3820,27 +3847,36 @@ async function hostStream() {
 }
 async function main() {
   const start = await read("start");
+  check(start.protocol === void 0 || start.protocol === 2, "unsupported protocol");
+  v2 = start.protocol === 2;
   check(Array.isArray(start.tools), "invalid tools");
   for (const tool of start.tools) {
     check(object(tool) && (tool.description === void 0 || typeof tool.description === "string") && (tool.parameters === void 0 || object(tool.parameters)), "invalid tool definition");
-    proxy(tool.name, tool.description);
+    proxy(tool.name, tool.description, tool.parameters);
   }
   context.tools = [...tools.values()];
+  const prompts = v2 ? [{ role: "user", content: textOf(start), timestamp: Date.now() }] : [];
   const config = {
     model,
     toolExecution: "sequential",
-    convertToLlm: () => [],
-    finishTurn({ context: context2, newMessages }) {
-      context2.messages.length = 0;
+    convertToLlm: (messages) => messages,
+    finishTurn({ context: context2, newMessages, message, toolResults }) {
+      check(rawCalls.size === 0, "unsettled calls");
+      const text = message.content.filter((c) => c.type === "text").map((c) => c.text).join("");
+      if (v2) receipt = hash([hash(text), ...toolResults.map((r) => (r.isError ? "1:" : "0:") + hash(r.content[0].text))].join("|"));
+      const offset = context2.messages.lastIndexOf(message);
+      if (offset > 0) context2.messages.splice(0, offset);
       newMessages.length = 0;
+      if (toolResults.length) turn++;
     }
   };
-  await runAgentLoop([], context, config, async (event) => {
-    if (event.type === "tool_execution_end" && event.isError) {
+  await runAgentLoop(prompts, context, config, async (event) => {
+    if (event.type === "tool_execution_start") exchanged = false;
+    if (event.type === "tool_execution_end" && !exchanged) {
       throw new ProtocolError("tool exchange failed: expected matching result");
     }
   }, void 0, hostStream);
-  emit("done");
+  emit("done", v2 ? { receipt } : {});
 }
 try {
   await main();

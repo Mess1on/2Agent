@@ -174,14 +174,17 @@ class AutoRetryPolicyTest {
             "the pre-send experimental switch must not disable reconnect after a timeout",
             decision.contains("(recoveryOptions.retry || interruptionClass)"),
         )
-        assertTrue(decision.contains("preAnswerTimeout -> preAnswerRetryDelaySec(retryAttempt)"))
+        val retryBody = vm.substringAfter("if (autoRetryProvider) {").substringBefore("if (managedInterruption) {")
+        assertTrue(retryBody.contains("preAnswerTimeout -> preAnswerRetryDelaySec(retryAttempt)"))
         val waitStart = vm.indexOf("firstTokenWaitJob = viewModelScope.launch {")
         val startedChunk = vm.indexOf("if (chunk is LLMStreamChunk.Started) {")
         assertTrue("wait hint is armed before headers", waitStart in 1 until startedChunk)
-        assertFalse(
-            "the Started branch must not restart the timer from headers",
-            vm.substring(startedChunk, startedChunk + 400).contains("firstTokenWaitJob"),
-        )
+        val firstContent = vm.indexOf("else if (firstContentSeen.compareAndSet(false, true))", startedChunk)
+        assertTrue("first content follows headers", firstContent > startedChunk)
+        val headerHandling = vm.substring(startedChunk, firstContent)
+        assertTrue(headerHandling.contains("headersAtMs = android.os.SystemClock.elapsedRealtime()"))
+        assertFalse("headers must not reset or cancel the timer", headerHandling.contains("firstTokenWaitJob"))
+        assertTrue("first real content cancels the timer", vm.substring(firstContent).substringBefore("val now =").contains("firstTokenWaitJob?.cancel()"))
         assertTrue(vm.contains("val waited = ((android.os.SystemClock.elapsedRealtime() - streamStartMs) / 1000).toInt()"))
     }
 }

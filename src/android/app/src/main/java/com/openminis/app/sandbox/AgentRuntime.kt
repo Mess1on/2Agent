@@ -21,12 +21,27 @@ object AgentRuntime {
 
     @JvmStatic fun toolDir(context: Context): File = File(prepare(context), "bin")
 
-    @JvmStatic fun command(context: Context, pi: Boolean): String {
-        val base = prepare(context)
-        fun quote(name: String) = "'" + File(base, name).absolutePath.replace("'", "'\\''") + "'"
-        val exe = if (pi) "bin/node" else "bin/python3"
-        val script = if (pi) "cores/pi.mjs" else "cores/freehand.py"
-        return "exec ${quote(exe)} ${quote(script)}"
+    /** Only FreeHand uses the direct application process path. */
+    internal fun startFreeHand(context: Context): Process {
+        val base = prepare(context, verify = true)
+        val builder = ProcessBuilder(File(base, "bin/python3").absolutePath,
+            File(base, "cores/freehand.py").absolutePath).directory(base)
+        builder.environment().apply {
+            clear()
+            put("PATH", "/system/bin")
+            put("LANG", "C.UTF-8")
+            put("PYTHONDONTWRITEBYTECODE", "1")
+        }
+        return SpawnSignalMask.start(builder)
+    }
+
+    /** Pi runs only as the app UID in the existing Android Chroot. No command,
+     * key or model argument from the conversation enters this fixed command. */
+    internal fun startPi(context: Context, sessionId: String): Process {
+        val base = prepare(context, verify = true)
+        fun quoted(relative: String) = "'" + File(base, relative).absolutePath.replace("'", "'\\''") + "'"
+        return CoreSandbox.start(context, sessionId,
+            "exec ${quoted("bin/node")} ${quoted("cores/pi.mjs")}")
     }
 
     private fun sha(input: InputStream): String {
@@ -61,14 +76,14 @@ object AgentRuntime {
         Files.deleteIfExists(file.toPath())
     }
 
-    @Synchronized private fun prepare(context: Context): File {
+    @Synchronized private fun prepare(context: Context, verify: Boolean = false): File {
         val root = File(context.noBackupFilesDir, "agent-runtime")
         val native = File(checkNotNull(context.applicationInfo.nativeLibraryDir))
         ready?.let {
             if (it.root == root && it.native == native) {
                 val now = System.nanoTime()
-                if (now - checkedAt in 0L..1_000_000_000L) return it.dir
-                if (it.valid(false)) { checkedAt = now; return it.dir }
+                if (!verify && now - checkedAt in 0L..1_000_000_000L) return it.dir
+                if (it.valid(verify)) { checkedAt = now; return it.dir }
             }
         }
         val index = context.assets.open("agent-runtime/runtime.txt").bufferedReader().use { it.readText() }

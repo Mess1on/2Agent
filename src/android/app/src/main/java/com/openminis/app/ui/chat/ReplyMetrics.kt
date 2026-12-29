@@ -21,6 +21,7 @@ internal object ReplyMetrics {
         is LLMStreamChunk.Text -> !AssistantTextVisibility.rendersNothing(chunk.text)
         is LLMStreamChunk.ThinkingDelta -> chunk.text.isNotBlank()
         is LLMStreamChunk.ReasoningContent -> false
+        is LLMStreamChunk.ResponsesReasoningItem -> false
         else -> true
     }
 }

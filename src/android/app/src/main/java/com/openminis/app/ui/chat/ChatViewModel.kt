@@ -49,6 +49,7 @@ import com.openminis.app.data.repository.ProviderRepository
 import com.openminis.app.provider.DsmlLeak
 import com.openminis.app.provider.ImageBudget
 import com.openminis.app.provider.LLMProvider
+import com.openminis.app.provider.openai.ResponsesReasoningPassback
 import com.openminis.app.provider.ProviderFactory
 import com.openminis.app.provider.catalogMaxThinkingLevel
 import com.openminis.app.provider.withIdleTimeout
@@ -2077,7 +2078,7 @@ class ChatViewModel(
     private data class ContextMeasurement(val history: Int, val fixed: Int, val ratio: Double, val source: String, val measured: Int)
 
     private fun contextMeasurement(override: Double? = null): ContextMeasurement {
-        val history = ContextSizeMeter.estimateTokens(effectiveAgentHistoryUncounted(), reasoningEchoed())
+        val history = estimateHistory(effectiveAgentHistoryUncounted())
         val model = currentModel?.id
         val ratio = override ?: contextCalibrationRatio(model)
         val source = if (override != null) "forced"
@@ -2117,10 +2118,11 @@ class ChatViewModel(
     private var lastDispatchWindow = 0
 
     /** Record our estimate of the request being sent; returns its calibrated size. */
-    private fun recordContextDispatch(history: List<LLMMessage>, model: LLMModel? = currentModel): Int {
+    private fun recordContextDispatch(history: List<LLMMessage>, serving: LLMProvider): Int {
+        val model = serving.model
         lastDispatchModel = model
         lastDispatchWindow = resolvedContextWindow(model)?.first ?: 0
-        lastDispatchEstimate = ContextSizeMeter.estimateTokens(history, reasoningEchoed()) + contextFixedTokens
+        lastDispatchEstimate = estimateHistory(history, serving) + contextFixedTokens
         lastDispatchRatio = contextCalibrationRatio(model?.id)
         lastDispatchPredicted = ContextSizeMeter.calibrated(lastDispatchEstimate, lastDispatchRatio)
         return lastDispatchPredicted
@@ -2132,6 +2134,13 @@ class ChatViewModel(
     /** [T-ctx-count-reasoning] Whether the live provider replays past reasoning. */
     private fun reasoningEchoed(): Boolean =
         currentProvider?.echoesReasoningContent(_thinkingLevel.value) == true
+
+    private fun replayScope(serving: LLMProvider?) =
+        (serving as? com.openminis.app.provider.openai.OpenAIProvider)?.responsesReplayScope()
+
+    private fun estimateHistory(history: List<LLMMessage>, serving: LLMProvider? = currentProvider): Int =
+        ContextSizeMeter.estimateForProvider(history,
+            serving?.echoesReasoningContent(_thinkingLevel.value) == true, replayScope(serving))
 
     /** Frozen trim for [trimStateSid]; re-applied to every request until the next re-plan. */
     private var trimState: ContextTrimPlanner.State? = null
@@ -2204,8 +2213,9 @@ class ChatViewModel(
     private fun trimMeasure(): (List<LLMMessage>) -> Int {
         val ratio = contextCalibrationRatio()
         val echo = reasoningEchoed()
+        val scope = replayScope(currentProvider)
         val fixed = contextFixedTokens
-        return { history -> ContextSizeMeter.calibrated(ContextSizeMeter.estimateTokens(history, echo) + fixed, ratio) }
+        return { history -> ContextSizeMeter.calibrated(ContextSizeMeter.estimateForProvider(history, echo, scope) + fixed, ratio) }
     }
 
     /** The frozen trim applied to a compacted history (measurement and requests share it). */
@@ -2320,7 +2330,7 @@ class ChatViewModel(
         val compacted = RequestContextBuilder.compacted(agentHistory, currentCompaction(), COMPACT_KEEP_RECENT_USER_TURNS)
         val trimmed = applyFrozenTrim(compacted)
         val calibrated = trimMeasure()(trimmed)
-        val raw = ContextSizeMeter.estimateTokens(trimmed, reasoningEchoed()) + contextFixedTokens
+        val raw = estimateHistory(trimmed) + contextFixedTokens
         return calibrated > wm.hard && raw > wm.hard
     }
 
@@ -6776,10 +6786,10 @@ class ChatViewModel(
         val edit = context.getSharedPreferences("minis_core",0).edit()
         val value = selectedCore.value
         if(value == ChatCore.MINIS) edit.remove("chat:$id") else edit.putString("chat:$id",value.name)
+        edit.remove("piCompat:$id") // Fix1's optional route is no longer consulted.
         edit.apply()
     }
-    @Suppress("UNUSED_PARAMETER") // Single native backend; retain the caller ABI.
-    internal fun saveChatCore(core: ChatCore, preferChroot: Boolean): Boolean {
+    internal fun saveChatCore(core: ChatCore): Boolean {
         if (helperSessionOccupied || _isCompacting.value || liveTurn.liveGeneration() != null) return false
         if (core != selectedCore.value) {
             contextFixedTokens = 0
@@ -12123,19 +12133,20 @@ class ChatViewModel(
             taskControl.begin(turnGen,interactive && !isHelper,guard && (options.checkpoint || taskControl.goal.value?.status == "active"))
             var returned = false
             val core = selectedCore.value
-            val driver = if (core == ChatCore.MINIS) null else CoreRun(context, activeSessionId, core)
+            val driver = if (core == ChatCore.MINIS) null else
+                CoreRun(context, core, activeSessionId) { liveTurn.isLive(turnGen) }
             val view = if (core == ChatCore.FREEHAND && !isHelper) FreeHandContext(turnGen) else null
             if (view != null) workingView.set(view)
             try {
                 runAgentLoopBody(provider, systemPrompt, fallbackProviders, fallbackStrategy, prefill, turnGen, driver, options, allowed)
                 returned = true
             } finally {
-                withContext(NonCancellable) { taskControl.finish(turnGen, returned) }
+                driver?.close()
                 if (view != null) {
                     workingView.compareAndSet(view, null)
                     view.close()
                 }
-                driver?.close()
+                withContext(NonCancellable) { taskControl.finish(turnGen, returned) }
             }
         } catch (ce: kotlinx.coroutines.CancellationException) {
             // [stop-diag] Logged and rethrown; behaviour unchanged.
@@ -12341,9 +12352,7 @@ class ChatViewModel(
                     if (repairs.isNotEmpty()) {
                         AppLogger.warning(
                             "ToolPreflight",
-                            "[ToolRepair] REPAIRED tool=$name id=$id strategies=[${repairs.joinToString(", ")}] " +
-                                "argsKeys=[${args.keys().asSequence().toList().sorted().joinToString(",")}] " +
-                                "rawTail=<<<${toolInputChunkRings[id]?.lastOrNull()?.take(500) ?: ""}>>>"
+                            "[ToolRepair] REPAIRED repairs=${repairs.size} fields=${args.length()}"
                         )
                     }
                     // [T-truncated-args-visibility #119] Non-null when THIS call's
@@ -12496,17 +12505,8 @@ class ChatViewModel(
                         val chunkRing: List<String> = toolInputChunkRings.remove(id) ?: emptyList()
                         AppLogger.warning(
                             "ToolPreflight",
-                            "BLOCKED tool=$name id=$id reason=\"$preflightError\" " +
-                                "argsKeys=[${args.keys().asSequence().toList().sorted().joinToString(",")}] " +
-                                "chunkCount=${chunkRing.size} " +
-                                "lastChunk=<<<${chunkRing.lastOrNull()?.take(500) ?: ""}>>>"
+                            "BLOCKED fields=${args.length()} chunkCount=${chunkRing.size} lastLen=${chunkRing.lastOrNull()?.length ?: 0}"
                         )
-                        chunkRing.forEachIndexed { i, snap ->
-                            AppLogger.warning(
-                                "ToolPreflight",
-                                "  chunk[$i] bytes=${snap.toByteArray(Charsets.UTF_8).size} raw=<<<${snap.take(500)}>>>"
-                            )
-                        }
                         // English literal — string resource lookup intentionally
                         // avoided to keep this commit independent of any in-flight
                         // strings.xml refactor in other sessions. Promote to a
@@ -12844,7 +12844,11 @@ class ChatViewModel(
         val detail = when (actual) {
             is LLMError.InvalidApiKey -> "认证或授权失败，请检查提供商设置。"
             is LLMError.RateLimited -> "服务正在限流，请稍后再试。"
-            is LLMError.ProviderError -> if (actual.httpStatus in listOf(400,413,422)) "参数或上下文被服务拒绝，请检查输入。" else actual.detail.ifBlank { interruption.text }
+            is LLMError.ProviderError -> when {
+                ResponsesReasoningPassback.isRejection(actual) -> actual.detail
+                actual.httpStatus in listOf(400,413,422) -> "参数或上下文被服务拒绝，请检查输入。"
+                else -> actual.detail.ifBlank { interruption.text }
+            }
             is LLMError.TransientError -> actual.detail.ifBlank { interruption.text }
             is com.openminis.app.provider.openai.StreamDeliveryUnknown -> actual.message ?: interruption.text
             else -> interruption.text
@@ -13663,6 +13667,10 @@ class ChatViewModel(
             // server-emitted value round-trips on the next request — DeepSeek V4
             // emits "" legitimately and fabricated text would be in-context-learned.
             var turnReasoningBlob: String? = null
+            // Responses API reasoning output items are opaque and must be
+            // replayed verbatim on the same model. Keep all complete items from
+            // this response; the user-visible summary remains separate.
+            val turnResponsesReasoningItems = mutableListOf<String>()
             // T321: capture finish_reason from LLMStreamChunk.Finished so we can
             // log it at turn-end alongside the empty-turn warning.
             var turnFinishReason: String? = null
@@ -13689,7 +13697,9 @@ class ChatViewModel(
             // unused call here sized it from the PREVIOUS turn's reported input
             // and logged that number — field log: "dynamicMaxTokens: 8730" while
             // the request went out with 16384. Removed.
-            driver?.model(fixedTools)
+            driver?.model(fixedTools, agentHistory.lastOrNull {
+                it.role == LLMMessage.Role.USER && it.contentParts.none { p -> p is AgentContentPart.ToolResult }
+            }?.content.orEmpty())
             val toolCalls = mutableListOf<Triple<String, String, JSONObject>>() // id, name, args
             // [T-android-gemini3-thoughtsig / #179] toolCallId -> Gemini 3.x
             // thoughtSignature for this turn's calls (null for other providers).
@@ -13801,6 +13811,7 @@ class ChatViewModel(
                     dedupeCompleteCounts.clear()
                     inFlightRenamedId.clear()
                     turnReasoningBlob = null
+                    turnResponsesReasoningItems.clear()
                     turnFinishReason = null
                     turnRefusalCategory = null
                     turnRefusalExplanation = null
@@ -13973,7 +13984,7 @@ class ChatViewModel(
                         // for it calibrates the meter, and size max_tokens from it.
                         var dispatchInputTokens = 0
                         val requestContext = RequestContextBuilder.build(requestContextInput()) { outboundHistory ->
-                            dispatchInputTokens = recordContextDispatch(outboundHistory, currentProvider.model)
+                            dispatchInputTokens = recordContextDispatch(outboundHistory, currentProvider)
                             AppLogger.info(
                                 TAG,
                                 "[CtxMeter] dispatch model=${currentModel?.id ?: "?"} estimate=$lastDispatchEstimate " +
@@ -14497,6 +14508,9 @@ class ChatViewModel(
                         // the thinking panel is driven by ThinkingDelta events above.
                         turnReasoningBlob = chunk.content
                     }
+                    is LLMStreamChunk.ResponsesReasoningItem -> {
+                        turnResponsesReasoningItems += chunk.item
+                    }
                     is LLMStreamChunk.Finished -> {
                         // T321: stash for empty-turn diagnostic logging below.
                         turnFinishReason = chunk.stopReason
@@ -14640,7 +14654,7 @@ class ChatViewModel(
                             interruptionClass -> interruptionRetryDelaySec(retryAttempt)
                             else -> autoRetryDelaySec(retryAttempt, actual)
                         }
-                        val errDesc = actual.message ?: actual.javaClass.simpleName
+                        val errDesc = ResponsesReasoningPassback.safeError(actual.message ?: actual.javaClass.simpleName)
                         retryAttempt = retryNumber
                         if (retryCause == null) retryCause = actual as? com.openminis.app.data.model.LLMError
                         AppLogger.warning(TAG_STREAM, "[AutoRetry] managed failure on ${currentProvider.model.displayName}, retry $retryNumber/${retryLadder.size} in ${delaySec}s: $errDesc")
@@ -14756,7 +14770,7 @@ class ChatViewModel(
                         val delaySec = autoRetryDelaySec(retryAttempt, actual)
                         if (retryCause == null) retryCause = actual as? com.openminis.app.data.model.LLMError
                         retryAttempt += 1
-                        val errDesc = actual.message ?: actual.javaClass.simpleName
+                        val errDesc = ResponsesReasoningPassback.safeError(actual.message ?: actual.javaClass.simpleName)
                         Log.w(TAG, "🔁 Transient error on ${currentProvider.model.displayName}, retry $retryAttempt/${AUTO_RETRY_DELAYS_SEC.size} in ${delaySec}s: $errDesc")
                         withContext(Dispatchers.Main) {
                             _autoRetryAttempt.value = retryAttempt
@@ -15019,8 +15033,10 @@ class ChatViewModel(
                     // group, as on iOS; other errors are unaffected.
                     val isDirectEntryOverflow = _selectedGroupId.value == null &&
                         ContextOverflowGuard.isContextOverflow(overflowErr?.httpStatus, overflowErr?.detail)
+                    // Changing providers cannot repair a missing stateless reasoning item.
+                    val isReasoningContinuationRejection = ResponsesReasoningPassback.isRejection(actual)
                     val shouldFallback = !isDirectEntryOverflow && (isRateLimit || is5xx || isFallbackableError ||
-                        loopFallbackStrategy == com.openminis.app.data.model.FallbackStrategy.always)
+                        loopFallbackStrategy == com.openminis.app.data.model.FallbackStrategy.always) && !isReasoningContinuationRejection
                     // [T-android-fallback-chain-refill] Rebuild from the live
                     // group, excluding everything already tried in this streak,
                     // instead of popping a queue that can only shrink. The
@@ -15091,8 +15107,8 @@ class ChatViewModel(
                         // resolved modelId ACTUALLY changes; an endpoint/instance-
                         // only change must not surface to the UI.
                         val isRealModelChange = next.model.id != currentProvider.model.id
-                        fallbackReasons.add("⚠️ ${currentProvider.model.displayName}: $reason")
-                        Log.i(TAG, "🔀 $reason on ${currentProvider.model.displayName}, switching to ${next.model.displayName} (realModelChange=$isRealModelChange)")
+                        fallbackReasons.add("⚠️ ${currentProvider.model.displayName}: ${ResponsesReasoningPassback.safeError(reason)}")
+                        Log.i(TAG, "Provider fallback: ${actual.javaClass.simpleName}, realModelChange=$isRealModelChange")
                         currentProvider = next
                         currentIdentity = providerIdentity(nextCandidate.entryId)
                         // [T-fallback-5xx-status] Fresh same-model budget for the
@@ -15280,8 +15296,12 @@ class ChatViewModel(
             // `reasoning_content: ""` on non-thinking turns). Fall back to the
             // ThinkingDelta concatenation only when no blob arrived; in that case
             // an empty buffer becomes null (no field to round-trip).
-            val turnReasoningContent: String? = turnReasoningBlob
-                ?: turnThinking.toString().takeIf { it.isNotEmpty() }
+            val visibleReasoning = turnReasoningBlob ?: turnThinking.toString().takeIf { it.isNotEmpty() }
+            val turnReasoningContent = if (turnResponsesReasoningItems.isEmpty()) visibleReasoning else
+                ResponsesReasoningPassback.encode(
+                    turnResponsesReasoningItems, visibleReasoning,
+                    (currentProvider as? com.openminis.app.provider.openai.OpenAIProvider)?.responsesReplayScope(),
+                ) ?: visibleReasoning
 
             agentHistory.add(LLMMessage(
                 role = LLMMessage.Role.ASSISTANT,
@@ -15320,7 +15340,7 @@ class ChatViewModel(
                 // The leaked turn is removed from agentHistory and its thinking
                 // blocks from the bubble first, so the markup is never replayed
                 // to the model or persisted.
-                val dsmlReasoning = turnReasoningContent ?: turnThinking.toString()
+                val dsmlReasoning = visibleReasoning.orEmpty()
                 val dsmlMarker = DsmlLeak.marker(dsmlReasoning)
                 if (recovery?.handled != true && !managedGoal && dsmlMarker != null && DsmlLeak.isLeak(
                         turnHasText = EmptyTurnRecovery.turnHasText(turnText, allToolBlocks, turnStartBlockIndex),
@@ -21017,11 +21037,12 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             val inventoryFileUris = mutableListOf<Uri>()
             val inventoryFileNames = mutableListOf<String>()
 
-            if (entity.role == "assistant" && !entity.reasoningContent.isNullOrEmpty()) {
+            val restoredThinking = ResponsesReasoningPassback.displayText(entity.reasoningContent)
+            if (entity.role == "assistant" && restoredThinking.isNotEmpty()) {
                 blocks.add(AssistantBlock(
                     id = "thinking_restored_${entity.id}",
                     kind = "thinking",
-                    content = entity.reasoningContent,
+                    content = restoredThinking,
                     toolTitle = "Thinking",
                     toolStatus = ToolBlockStatus.SUCCESS,
                 ))

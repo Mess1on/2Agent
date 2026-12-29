@@ -156,6 +156,11 @@ internal class RecoveryTransport(
                         ctx.record(Stage.SECURITY_ERROR)
                         throw ctx.failure(RecoveryContext.SECURITY)
                     }
+                    // A provider-declared continuation rejection is not an interrupted stream.
+                    if (com.openminis.app.provider.openai.ResponsesReasoningPassback.isRejection(e)) {
+                        ctx.record(Stage.HTTP_REJECTED)
+                        throw e
+                    }
                     if (attempt.stall != null && attempt.sent) {
                         ctx.record(if (attempt.firstEvent) Stage.PROTOCOL_ERROR else Stage.TIME_LIMIT)
                         throw ctx.failure(if (attempt.firstEvent) RecoveryContext.INTERRUPTED else RecoveryContext.TIMEOUT)

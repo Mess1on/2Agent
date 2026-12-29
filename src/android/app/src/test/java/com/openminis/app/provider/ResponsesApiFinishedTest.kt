@@ -64,6 +64,49 @@ class ResponsesApiFinishedTest {
         }
     }
 
+    @Test fun encryptedItemGoesToTheNextRequestOnlyOnTheSameRoute() = runBlocking {
+        val p = OpenAIProvider("local", LLMModel(id = "test-reasoner", displayName = "fixture", provider = "test",
+            supportsReasoning = true), basePath = server.url("/v1").toString(), useResponsesAPI = true)
+        p.thinkingRuleInstanceId = "provider-a"
+        p.sessionId = "session-a"
+        val question = LLMMessage(LLMMessage.Role.USER, "hello")
+        val item = """{"id":"rs_test","type":"reasoning","summary":[],"encrypted_content":"opaque-test"}"""
+        val output = """{"type":"response.completed","response":{"status":"completed","output":[$item]}}"""
+        val frames = "data: {\"type\":\"response.output_item.done\",\"item\":$item}\n\n" +
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\ndata: $output\n\n"
+        repeat(3) { server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(frames)) }
+        suspend fun send(history: List<LLMMessage>) = p.streamMessageClamped(
+            history, null, 256, null, emptyList(), emptyList(), ThinkingLevel.HIGH).toList()
+        val captured = send(listOf(question)).filterIsInstance<LLMStreamChunk.ResponsesReasoningItem>().single()
+        val first = org.json.JSONObject(server.takeRequest().body.readUtf8())
+        assertEquals("reasoning.encrypted_content", first.getJSONArray("include").getString(0))
+        val encoded = com.openminis.app.provider.openai.ResponsesReasoningPassback.encode(
+            listOf(captured.item), "display-only", p.responsesReplayScope())!!
+        val history = listOf(question, LLMMessage(LLMMessage.Role.ASSISTANT, "answer", reasoningContent = encoded),
+            LLMMessage(LLMMessage.Role.USER, "continue"))
+        send(history)
+        val sent = org.json.JSONObject(server.takeRequest().body.readUtf8())
+        val a = sent.getJSONArray("input")
+        assertEquals("opaque-test", a.getJSONObject(1).getString("encrypted_content"))
+        assertEquals("assistant", a.getJSONObject(2).getString("role"))
+        assertTrue(!sent.toString().contains("display-only") && !sent.toString().contains("rs_test"))
+        p.sessionId = "session-b"
+        send(history)
+        assertTrue(!server.takeRequest().body.readUtf8().contains("opaque-test"))
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test fun explicitRejectionInAStreamDoesNotBecomeANetworkDrop() {
+        for (event in listOf(
+            """{"type":"error","message":"missing reasoning context"}""",
+            """{"type":"response.failed","response":{"error":{"code":"missing_reasoning_context"}}}""",
+        )) {
+            val ex = runCatching { responsesChunks("data: $event\n\n") }.exceptionOrNull()
+            assertTrue(com.openminis.app.provider.openai.ResponsesReasoningPassback.isRejection(requireNotNull(ex)))
+        }
+        assertEquals(2, server.requestCount)
+    }
+
     // ── The regression ───────────────────────────────────────────────────
 
     @Test
