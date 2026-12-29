@@ -14,6 +14,9 @@ internal object CorePrompts {
         else -> pi
     }
 
+    /** The project default built-in prompt of [core] in the main chat. */
+    internal fun defaultFor(core: ChatCore): String = section(core, false)
+
     fun summary(core: ChatCore, helper: Boolean, native: String): String = when {
         helper || core == ChatCore.MINIS -> native
         core == ChatCore.FREEHAND -> checkpoint + "\n" +

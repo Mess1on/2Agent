@@ -18869,7 +18869,14 @@ Memory system (currently DISABLED):
         }
         val minisUrlNote = if (browserToolEnabled) """IMPORTANT: minis:// URLs are app-internal — they are NOT web URLs. Do NOT pass minis:// action URLs (open_terminal, views, settings) to browser_use — those are app deep links, use Markdown links in chat instead. However, minis:// resource URLs CAN be opened in browser_use with navigate. All directories under /var/minis/ are accessible: workspace, attachments, offloads, shared, etc. The built-in browser fully supports minis:// — HTML pages and all sub-resources (JS, CSS, images, fonts, etc.) referenced via minis:// absolute URLs or relative paths resolve correctly within the current session. When building multi-file web projects, use file_write to create files in the same directory (e.g. /var/minis/workspace/myapp/), then reference sub-resources with relative paths in HTML (e.g. <link href="style.css">, <script src="app.js">, <img src="logo.png">). The browser resolves relative paths against the minis:// base URL automatically. Cross-directory references also work with absolute minis:// URLs (e.g. <img src="minis://attachments/photo.png"> from a workspace HTML page). Navigate to the entry HTML to preview, e.g. minis://workspace/myapp/index.html.""" else """IMPORTANT: minis:// URLs are app-internal — they are NOT web URLs. Do NOT treat minis:// action URLs (open_terminal, views, settings) as web links — those are app deep links, use Markdown links in chat instead."""
         // The native adapter rewrites compatibility paths at execution time, not here.
-        val profile = CorePrompts.section(selectedCore.value, isHelper)
+        // Settings → Agent Runtime → 内置提示词: a per-kernel edit replaces the
+        // project's built-in prompt of this core; helpers and blank entries keep it.
+        val profile = CorePromptOverrides.profile(
+            context,
+            selectedCore.value,
+            isHelper,
+            CorePrompts.section(selectedCore.value, isHelper),
+        )
         val base = identitySection + profile + """Use the phone's native Android tools proactively. Commands run via `/system/bin/sh -c` with Android toybox. After chroot they run as the app UID, not root. This is the phone filesystem, not a separate Linux distribution. No Alpine package manager or automatic Bash installation. Check optional commands with `command -v <name>`; do not assume Bash, Python, Node, GNU tools, or any package installer.
 
 Available tools:
